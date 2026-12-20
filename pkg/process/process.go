@@ -11,6 +11,7 @@ import (
 
 	errUtils "github.com/cloudposse/atmos/errors"
 	metricsprocess "github.com/cloudposse/atmos/pkg/metrics/process"
+	"github.com/cloudposse/atmos/pkg/perf"
 )
 
 // Runner executes a task and returns the observed process result.
@@ -33,6 +34,18 @@ type TaskSpec struct {
 	// Steps that report their own result, such as shell and atmos steps, set it so running them
 	// through the runner does not add a "Total for this invocation" line they never printed.
 	SkipMetrics bool
+	// Interrupt selects what happens to the running child when Atmos receives SIGINT or SIGTERM.
+	// The zero value keeps the default: the child's process tree is terminated.
+	Interrupt InterruptPolicy
+	// ForwardSignals preserves an owned shutdown signal during context cancellation.
+	// Callers must retain signal ownership until the child and their cleanup finish.
+	ForwardSignals bool
+	// DirectChild keeps the child in the caller's group and targets only its process handle.
+	DirectChild bool
+	// ShutdownEscalation lists signals sent, childShutdownGrace apart, to a direct child that
+	// survives a forwarded shutdown signal before it is killed. Interactive shells ignore
+	// SIGTERM, so they receive SIGHUP here and can still run their own exit handling.
+	ShutdownEscalation []os.Signal
 }
 
 // Streams contains the standard streams passed to a subprocess.
@@ -53,8 +66,15 @@ type Result struct {
 	Signaled     bool
 	Signal       string
 	SignalNumber int
-	StartedAt    time.Time
-	FinishedAt   time.Time
+	// InputErr and OutputErr record I/O failures separately from cancellation when
+	// ForwardSignals is enabled.
+	InputErr  error
+	OutputErr error
+	// ShutdownForwarded records successful signal forwarding (or terminal delivery),
+	// rather than cancellation that arrived only after the child completed.
+	ShutdownForwarded bool
+	StartedAt         time.Time
+	FinishedAt        time.Time
 	// Metrics captures the subprocess tree's (this command plus any children,
 	// e.g. terraform plus its provider plugins) resource usage, collected
 	// from cmd.ProcessState once cmd.Wait() returns. Nil when the process
@@ -76,7 +96,14 @@ func NewDefaultRunner() Runner {
 }
 
 // Run executes spec with context-aware cancellation and exit-code preservation.
-func (r DefaultRunner) Run(ctx context.Context, spec TaskSpec) (result Result) {
+func (r DefaultRunner) Run(ctx context.Context, spec TaskSpec) Result { //nolint:gocritic // hugeParam: the public Runner interface takes TaskSpec by value.
+	defer perf.Track(nil, "process.DefaultRunner.Run")()
+
+	return r.run(ctx, &spec, (*exec.Cmd).Wait)
+}
+
+// run accepts the wait operation so tests can synchronize shutdown after reaping.
+func (r DefaultRunner) run(ctx context.Context, spec *TaskSpec, wait func(*exec.Cmd) error) (result Result) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -94,15 +121,91 @@ func (r DefaultRunner) Run(ctx context.Context, spec TaskSpec) (result Result) {
 		return result
 	}
 
-	command, err := resolveCommand(&spec)
+	command, err := resolveCommand(spec)
+	if err == nil {
+		err = gracefulStartError(ctx, spec.Interrupt)
+	}
 	if err != nil {
 		result.Err = fmt.Errorf(errUtils.ErrWrapFormat, errUtils.ErrProcessStartFailed, err)
 		result.ExitCode = -1
 		return result
 	}
-	executionCtx, cancel := context.WithCancel(ctx)
+	executionCtx, cancel := executionContext(ctx, spec.Interrupt)
 	defer cancel()
-	cmd := exec.CommandContext(executionCtx, command, spec.Args...)
+	cmd := buildCommand(executionCtx, command, spec)
+	var inputErrors, outputErrors *streamErrors
+	if spec.ForwardSignals {
+		inputErrors = trackInputErrors(cmd)
+		outputErrors = trackOutputErrors(cmd)
+	}
+
+	group := prepareChildGroup(executionCtx, cmd, spec)
+	if err := cmd.Start(); err != nil {
+		result.Err = fmt.Errorf(errUtils.ErrWrapFormat, errUtils.ErrProcessStartFailed, err)
+		result.ExitCode = -1
+		return result
+	}
+	result.Started = true
+	result.StartedAt = time.Now()
+	group.started(cancel)
+	leaveGracefulStop := group.joinGracefulStop(spec.Command, spec.Interrupt)
+
+	err = group.tolerateWaitDelay(ctx, wait(cmd))
+	result.ShutdownForwarded = group.shutdownForwarded.Load()
+	leaveGracefulStop()
+	group.finished()
+	recordStreamErrors(&result, inputErrors, outputErrors)
+	outcomeCtx, err := reconcileWaitOutcome(ctx, executionCtx, cmd, &result, err)
+	recordWaitOutcome(outcomeCtx, cmd, &result, err, !spec.SkipMetrics)
+	return result
+}
+
+// prepareChildGroup normally isolates the process tree unless a terminal or the
+// caller requires the direct child to remain in the parent's group.
+func prepareChildGroup(ctx context.Context, cmd *exec.Cmd, spec *TaskSpec) *childGroup {
+	var group *childGroup
+	if spec.DirectChild {
+		group = &childGroup{cmd: cmd, escalation: spec.ShutdownEscalation}
+	} else {
+		group = newChildGroup(cmd)
+	}
+	if spec.ForwardSignals {
+		group.forwardCancellationSignal(ctx)
+	}
+	return group
+}
+
+// recordStreamErrors collects I/O failures after the child and its stream copies finish.
+func recordStreamErrors(result *Result, inputErrors, outputErrors *streamErrors) {
+	if inputErrors != nil {
+		result.InputErr = inputErrors.err()
+	}
+	if outputErrors != nil {
+		result.OutputErr = outputErrors.err()
+	}
+}
+
+// reconcileWaitOutcome preserves independent stream failures and a handled shutdown's exit status.
+func reconcileWaitOutcome(ctx, executionCtx context.Context, cmd *exec.Cmd, result *Result, err error) (context.Context, error) {
+	// CommandContext may report cancellation after a signal handler exits zero.
+	// Report independent I/O failures even when Wait preferred cancellation.
+	if result.ShutdownForwarded &&
+		errors.Is(err, executionCtx.Err()) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		result.Canceled = ctx.Err() != nil
+		return context.WithoutCancel(ctx), errors.Join(result.InputErr, result.OutputErr)
+	}
+	for _, streamErr := range []error{result.InputErr, result.OutputErr} {
+		if streamErr != nil && !errors.Is(err, streamErr) {
+			err = errors.Join(err, streamErr)
+		}
+	}
+	return ctx, err
+}
+
+// buildCommand prepares the exec.Cmd for spec under the execution context.
+func buildCommand(ctx context.Context, command string, spec *TaskSpec) *exec.Cmd {
+	//nolint:gosec // The runner executes exactly the command its caller configured.
+	cmd := exec.CommandContext(ctx, command, spec.Args...)
 	cmd.Args[0] = spec.Command
 	applyWindowsCmdExeQuoting(cmd, spec.Command, spec.Args)
 	cmd.Dir = spec.Dir
@@ -112,24 +215,7 @@ func (r DefaultRunner) Run(ctx context.Context, spec TaskSpec) (result Result) {
 	cmd.Stdin = spec.Streams.Stdin
 	cmd.Stdout = writerOrDiscard(spec.Streams.Stdout)
 	cmd.Stderr = writerOrDiscard(spec.Streams.Stderr)
-
-	// Run the child in its own process group (unless it needs the terminal) so
-	// cancellation and Atmos being signalled terminate its whole process tree.
-	group := newChildGroup(cmd)
-
-	if err := cmd.Start(); err != nil {
-		result.Err = fmt.Errorf(errUtils.ErrWrapFormat, errUtils.ErrProcessStartFailed, err)
-		result.ExitCode = -1
-		return result
-	}
-	result.Started = true
-	result.StartedAt = time.Now()
-	group.started(cancel)
-
-	err = group.tolerateWaitDelay(ctx, cmd.Wait())
-	group.finished()
-	recordWaitOutcome(ctx, cmd, &result, err, !spec.SkipMetrics)
-	return result
+	return cmd
 }
 
 // recordWaitOutcome fills result from the finished command and its Wait error. The command's

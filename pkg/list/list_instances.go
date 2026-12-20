@@ -14,8 +14,10 @@ import (
 	e "github.com/cloudposse/atmos/internal/exec"
 	"github.com/cloudposse/atmos/pkg/auth"
 	authdeferred "github.com/cloudposse/atmos/pkg/auth/deferred"
+	"github.com/cloudposse/atmos/pkg/component/custom"
 	cfg "github.com/cloudposse/atmos/pkg/config"
 	"github.com/cloudposse/atmos/pkg/data"
+	"github.com/cloudposse/atmos/pkg/edition"
 	"github.com/cloudposse/atmos/pkg/git"
 	ghactions "github.com/cloudposse/atmos/pkg/github/actions"
 	"github.com/cloudposse/atmos/pkg/list/column"
@@ -41,6 +43,8 @@ import (
 var defaultInstanceColumns = []column.Config{
 	{Name: "Component", Value: "{{ .component }}"},
 	{Name: "Stack", Value: "{{ .stack }}"},
+	{Name: "Type", Value: "{{ .component_type }}"},
+	{Name: "Engine", Value: "{{ .engine }}"},
 }
 
 // InstancesCommandOptions contains options for the list instances command.
@@ -323,11 +327,8 @@ func metadataEnabled(metadata map[string]any) bool {
 // Only an explicit boolean false disables; a missing or non-boolean value
 // (e.g. the string "true") defaults to true, matching the Atmos Pro server-side
 // default. The caller is responsible for confirming a pro block exists.
-func proSettingEnabled(pro map[string]any) bool {
-	if enabled, ok := pro[enabledKey].(bool); ok {
-		return enabled
-	}
-	return true
+func proSettingEnabled(proBlock map[string]any) bool {
+	return pro.BlockEnabled(proBlock)
 }
 
 // driftSettingEnabled reads settings.pro.drift_detection.enabled, defaulting to
@@ -504,7 +505,14 @@ func getInstanceColumns(atmosConfig *schema.AtmosConfiguration, columnsFlag []st
 		return columns, nil
 	}
 
-	// Return default columns.
+	// Preserve the historical table for projects pinned before this transition.
+	changed, err := edition.BehaviorChanged(atmosConfig.Edition, "list.instances.engine_columns")
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return defaultInstanceColumns[:2], nil
+	}
 	return defaultInstanceColumns, nil
 }
 
@@ -650,6 +658,10 @@ func processInstancesWithDeps(
 		labelsFilter,
 		evalSections,
 	)
+	return instancesFromDescription(atmosConfig, stacksMap, stackPattern, err)
+}
+
+func instancesFromDescription(atmosConfig *schema.AtmosConfiguration, stacksMap map[string]any, stackPattern string, err error) ([]schema.Instance, map[string]any, error) {
 	if err != nil {
 		log.Error(errUtils.ErrExecuteDescribeStacks.Error(), "error", err)
 		return nil, nil, errors.Join(errUtils.ErrExecuteDescribeStacks, err)
@@ -660,6 +672,8 @@ func processInstancesWithDeps(
 	if err != nil {
 		return nil, nil, err
 	}
+
+	populateInstanceEngines(atmosConfig, stacksMap, instances)
 
 	// Sort instances.
 	instances = sortInstances(instances)
@@ -836,19 +850,21 @@ func processInstances(
 	labelsFilter map[string]string,
 	evalSections []string,
 ) ([]schema.Instance, map[string]any, error) {
-	return processInstancesWithDeps(
-		atmosConfig,
-		&e.DefaultStacksProcessor{},
-		authManager,
-		processTemplates,
-		processYamlFunctions,
-		skip,
-		stackPattern,
-		authDisabled,
-		tagsFilter,
-		labelsFilter,
-		evalSections,
-	)
+	kinds, err := custom.RegisterDeclaredKinds(atmosConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(kinds) == 0 {
+		return processInstancesWithDeps(atmosConfig, &e.DefaultStacksProcessor{}, authManager,
+			processTemplates, processYamlFunctions, skip, stackPattern, authDisabled, tagsFilter, labelsFilter, evalSections)
+	}
+	if authDisabled && !authdeferred.AuthDisabled(authManager) {
+		authManager = authdeferred.NewManager(authdeferred.AuthOptions{Disabled: true})
+	}
+	stacksMap, err := e.ExecuteDescribeStacksWithEvalSections(atmosConfig, "", nil, nil, nil,
+		false, processTemplates, processYamlFunctions, false, skip, authManager, tagsFilter, labelsFilter,
+		e.DescribeStacksErrorOptions{ExtraComponentTypes: kinds}, evalSections)
+	return instancesFromDescription(atmosConfig, stacksMap, stackPattern, err)
 }
 
 // applyConfigDefaultedInstancesFormat applies list.instances.format from atmos.yaml when
@@ -1300,6 +1316,7 @@ func processInstancesScopedClosure(atmosConfig *schema.AtmosConfiguration, opts 
 	if err != nil {
 		return nil, nil, err
 	}
+	populateInstanceEngines(atmosConfig, result.Stacks, instances)
 	return sortInstances(instances), dependencies.Membership(result.Closure), nil
 }
 

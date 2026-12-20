@@ -2,8 +2,8 @@ package exec
 
 import (
 	"path/filepath"
+	"sync/atomic"
 
-	cfg "github.com/cloudposse/atmos/pkg/config"
 	"github.com/cloudposse/atmos/pkg/schema"
 	u "github.com/cloudposse/atmos/pkg/utils"
 )
@@ -67,11 +67,13 @@ func areTerraformComponentModulesChangedIndexed(
 		return false, nil
 	}
 
-	// Only check terraform files.
-	relevantFiles := filesIndex.getRelevantFiles(cfg.TerraformComponentType, atmosConfig)
+	// Check every changed file, not only those under the Terraform base path. Local modules are
+	// commonly kept outside it (for example `modules/label` referenced as `../../modules/label`),
+	// and a change there must still mark the component as affected.
+	allFiles := filesIndex.getAllFiles()
 
 	// Check each file against all patterns (inverted loop order for better performance).
-	for _, changedFile := range relevantFiles {
+	for _, changedFile := range allFiles {
 		for _, pattern := range modulePatterns {
 			match, err := u.PathMatch(pattern, changedFile)
 			if err != nil {
@@ -86,6 +88,10 @@ func areTerraformComponentModulesChangedIndexed(
 
 	return false, nil
 }
+
+// watchPatternScans counts dependencies that had to be matched against the whole change set
+// because they contain glob syntax. Literal dependencies never increment it.
+var watchPatternScans atomic.Int64
 
 // isComponentDependentFolderOrFileChangedIndexed checks dependencies using indexed files.
 // This is an optimized version that reduces file iterations.
@@ -130,8 +136,19 @@ func isComponentDependentFolderOrFileChangedIndexed(
 			return false, "", "", err
 		}
 
+		// Literal paths are answered from the index. Matching every dependency against every
+		// changed file made selection grow with units times changed files.
+		if dep.LiteralPath || !schema.HasDependencyGlob(changedFileOrFolderAbs) {
+			if (pathPatternSuffix == "" && filesIndex.isChangedFile(changedFileOrFolderAbs)) ||
+				(pathPatternSuffix != "" && filesIndex.hasChangedUnder(changedFileOrFolderAbs)) {
+				isChanged = true
+			}
+			continue
+		}
+
 		pathPattern := changedFileOrFolderAbs + pathPatternSuffix
 
+		watchPatternScans.Add(1)
 		for _, changedFile := range allChangedFiles {
 			// Files are already absolute paths (normalized by changedFilesIndex during creation).
 			match, err := u.PathMatch(pathPattern, changedFile)

@@ -26,10 +26,10 @@ type AISettings struct {
 // AIProviderConfig contains configuration for a specific AI provider.
 type AIProviderConfig struct {
 	Model     string           `yaml:"model,omitempty" json:"model,omitempty" mapstructure:"model"`
-	ApiKey    string           `yaml:"api_key,omitempty" json:"api_key,omitempty" mapstructure:"api_key"` //nolint:gosec // G117: not a hardcoded credential, populated from !env YAML function
+	ApiKey    string           `yaml:"api_key,omitempty" json:"api_key,omitempty" mapstructure:"api_key"` // API key for the provider, typically supplied with the !env YAML function.
 	MaxTokens int              `yaml:"max_tokens,omitempty" json:"max_tokens,omitempty" mapstructure:"max_tokens"`
 	BaseURL   string           `yaml:"base_url,omitempty" json:"base_url,omitempty" mapstructure:"base_url"` // For Ollama or custom endpoints
-	Cache     *AICacheSettings `yaml:"cache,omitempty" json:"cache,omitempty" mapstructure:"cache,squash"`   // Token caching settings
+	Cache     *AICacheSettings `yaml:"cache,omitempty" json:"cache,omitempty" mapstructure:"cache"`          // Token caching settings
 
 	// CLI provider fields (for claude-code, codex-cli, copilot-cli, gemini-cli).
 	Binary       string   `yaml:"binary,omitempty" json:"binary,omitempty" mapstructure:"binary"`
@@ -41,9 +41,15 @@ type AIProviderConfig struct {
 
 // AICacheSettings contains token caching configuration.
 type AICacheSettings struct {
-	Enabled                  bool `yaml:"enabled,omitempty" json:"enabled,omitempty" mapstructure:"enabled"`                                                          // Enable token caching
-	CacheSystemPrompt        bool `yaml:"cache_system_prompt,omitempty" json:"cache_system_prompt,omitempty" mapstructure:"cache_system_prompt"`                      // Cache system prompt (Anthropic only)
-	CacheProjectInstructions bool `yaml:"cache_project_instructions,omitempty" json:"cache_project_instructions,omitempty" mapstructure:"cache_project_instructions"` // Cache ATMOS.md content (Anthropic only)
+	Enabled                  *bool `yaml:"enabled,omitempty" json:"enabled,omitempty" mapstructure:"enabled"`                                                          // Enable token caching (default: true when omitted)
+	CacheSystemPrompt        bool  `yaml:"cache_system_prompt,omitempty" json:"cache_system_prompt,omitempty" mapstructure:"cache_system_prompt"`                      // Cache system prompt (Anthropic and Bedrock)
+	CacheProjectInstructions bool  `yaml:"cache_project_instructions,omitempty" json:"cache_project_instructions,omitempty" mapstructure:"cache_project_instructions"` // Cache ATMOS.md content (Anthropic and Bedrock)
+}
+
+// IsEnabled reports whether token caching is enabled.
+// A nil receiver or an omitted `enabled` value means enabled; only an explicit `false` disables caching.
+func (c *AICacheSettings) IsEnabled() bool {
+	return c == nil || c.Enabled == nil || *c.Enabled
 }
 
 // AISessionSettings contains session management configuration.
@@ -98,10 +104,11 @@ type AIInstructionsSettings struct {
 
 // AIWebSearchSettings contains web search configuration.
 type AIWebSearchSettings struct {
-	Enabled      bool   `yaml:"enabled,omitempty" json:"enabled,omitempty" mapstructure:"enabled"`
-	GoogleAPIKey string `yaml:"google_api_key,omitempty" json:"google_api_key,omitempty" mapstructure:"google_api_key"` // For Google Custom Search
-	GoogleCSEID  string `yaml:"google_cse_id,omitempty" json:"google_cse_id,omitempty" mapstructure:"google_cse_id"`    // Google Custom Search Engine ID
-	MaxResults   int    `yaml:"max_results,omitempty" json:"max_results,omitempty" mapstructure:"max_results"`          // Maximum results to return
+	Enabled       bool   `yaml:"enabled,omitempty" json:"enabled,omitempty" mapstructure:"enabled"`
+	GoogleAPIKey  string `yaml:"google_api_key,omitempty" json:"google_api_key,omitempty" mapstructure:"google_api_key"`    // For Google Custom Search
+	GoogleCSEID   string `yaml:"google_cse_id,omitempty" json:"google_cse_id,omitempty" mapstructure:"google_cse_id"`       // Google Custom Search Engine ID
+	GoogleBaseURL string `yaml:"google_base_url,omitempty" json:"google_base_url,omitempty" mapstructure:"google_base_url"` // Custom Search JSON API URL (default: https://www.googleapis.com/customsearch/v1)
+	MaxResults    int    `yaml:"max_results,omitempty" json:"max_results,omitempty" mapstructure:"max_results"`             // Maximum results to return
 }
 
 // AIContextSettings contains automatic context discovery configuration.

@@ -36,6 +36,8 @@ type ShellSessionSpec struct {
 	// Interactive forwards host stdin to the session and suspends the Atmos
 	// SIGINT-exit handler so Ctrl-C is handled by the child process.
 	Interactive bool
+	// ForwardSignals forwards graceful shutdown to an attached session.
+	ForwardSignals bool
 	// DryRun logs the command without executing it.
 	DryRun bool
 	// Masker applies secret masking to PTY output. When nil, it defaults to
@@ -44,6 +46,8 @@ type ShellSessionSpec struct {
 	Masker iolib.Masker
 	// EnableMasking enables secret masking of session output where supported.
 	EnableMasking bool
+	// Launch optionally authorizes and starts the command with its final environment.
+	Launch func(context.Context, []string, func([]string) error) error
 }
 
 // RunShellStep routes a shell-family step: steps that request a terminal
@@ -93,26 +97,32 @@ func RunShellSession(ctx context.Context, spec *ShellSessionSpec) error {
 		return err
 	}
 
-	if spec.Interactive {
-		// The foreground child owns Ctrl-C for the duration of the session.
-		release := signals.SuspendInterruptExit()
-		defer release()
-	}
-
 	env := spec.Env
 	if len(env) == 0 {
 		env = os.Environ()
 	}
 	env = append(append([]string{}, env...), fmt.Sprintf("ATMOS_SHLVL=%d", shellLevel))
 
-	cmd := NewShellCommand(ctx, spec.Command)
+	executionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := NewShellCommand(executionCtx, spec.Command)
 	cmd.Dir = spec.Dir
-	cmd.Env = env
-
-	if spec.TTY && pty.IsSupported() {
-		return sessionExitError(runSessionPTY(ctx, cmd, spec))
+	start := func(checked []string) error {
+		if spec.Interactive {
+			// The child owns Ctrl-C only after credential admission.
+			release := signals.SuspendInterruptExit()
+			defer release()
+		}
+		cmd.Env = checked
+		if spec.TTY && pty.IsSupported() {
+			return sessionExitError(runSessionPTY(ctx, cmd, spec))
+		}
+		return sessionExitError(runSessionAttached(ctx, cmd, spec, cancel))
 	}
-	return sessionExitError(runSessionAttached(cmd, spec))
+	if spec.Launch != nil {
+		return spec.Launch(ctx, env, start)
+	}
+	return start(env)
 }
 
 // sessionShell returns the system shell and its command flag used to
@@ -140,7 +150,7 @@ func runSessionPTY(ctx context.Context, cmd *exec.Cmd, spec *ShellSessionSpec) e
 // runSessionAttached runs the command with the real standard streams
 // inherited directly (no PTY). Used on platforms without PTY support.
 // Masking cannot be applied to inherited file descriptors.
-func runSessionAttached(cmd *exec.Cmd, spec *ShellSessionSpec) error {
+func runSessionAttached(ctx context.Context, cmd *exec.Cmd, spec *ShellSessionSpec, cancel context.CancelFunc) error {
 	if spec.EnableMasking {
 		if spec.TTY {
 			// A PTY was requested but is unavailable on this platform - the
@@ -160,10 +170,18 @@ func runSessionAttached(cmd *exec.Cmd, spec *ShellSessionSpec) error {
 		cmd.Stdin = os.Stdin
 	}
 
+	group := prepareChildGroup(ctx, cmd, &TaskSpec{ForwardSignals: spec.ForwardSignals})
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf(errUtils.ErrWrapFormat, errUtils.ErrProcessStartFailed, err)
 	}
-	return cmd.Wait()
+	group.started(cancel)
+	err := group.tolerateWaitDelay(ctx, cmd.Wait())
+	group.finished()
+	// CommandContext can report cancellation when the child handled shutdown successfully.
+	if group.shutdownForwarded.Load() && errors.Is(err, context.Canceled) && cmd.ProcessState.Success() {
+		return nil
+	}
+	return err
 }
 
 // sessionExitError normalizes session errors: non-zero exits become

@@ -22,6 +22,7 @@ const (
 	// The name of the shared `$defs` entry that models an Atmos YAML function
 	// invocation in its authored (string) form.
 	yamlFunctionDef = "yamlFunction"
+	yamlFunctionRef = "#/$defs/" + yamlFunctionDef
 
 	// JSON Schema type names used when constructing and inspecting subschemas.
 	typeString  = "string"
@@ -98,6 +99,10 @@ func typeMapper(t reflect.Type) *jsonschema.Schema {
 			{Type: typeString, Description: "Duration such as \"500ms\", \"30s\", \"5m\", \"1h30m\", or \"2d\"; a bare number means seconds."},
 			{Type: typeNumber, Description: "Duration in seconds."},
 		}}
+	case reflect.TypeOf(schema.StepReady{}):
+		// `ready:` is a pattern string or a mapping of streams to patterns
+		// (see schema.StepReady.UnmarshalYAML).
+		return readySchema()
 	case reflect.TypeOf(schema.Condition{}):
 		// `when:` supports scalar, list, and object forms
 		// (see pkg/condition Condition.UnmarshalYAML).
@@ -128,8 +133,31 @@ func applyOverrides(r *jsonschema.Reflector, root *jsonschema.Schema) {
 		root.Definitions = jsonschema.Definitions{}
 	}
 	overrideSchemasSection(r, root)
+	overrideComponentConfigurations(r, root)
 	applyPolymorphicOverrides(root)
 	allowYamlFunctions(root)
+	// DependencyPath's custom decoder accepts only a pattern string or a
+	// single literal key with a nonempty path. Replace its reflected internal
+	// fields after the generic pass so an explicit literal cannot be null.
+	literal := jsonschema.NewProperties()
+	literal.Set("literal", &jsonschema.Schema{Type: typeString, MinLength: new(uint64(1))})
+	root.Definitions["DependencyPath"] = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{
+		{Type: typeString},
+		{Type: typeObject, Properties: literal, Required: []string{"literal"}, AdditionalProperties: jsonschema.FalseSchema},
+	}}
+	// Artifact trusted keys are decoded strictly and do not use the generic
+	// string-to-slice coercion that other configuration fields support.
+	if def := root.Definitions["ArtifactVerificationConfig"]; def != nil {
+		if keys, ok := def.Properties.Get("trusted_keys"); ok {
+			filtered := keys.AnyOf[:0]
+			for _, branch := range keys.AnyOf {
+				if branch.Type != typeString {
+					filtered = append(filtered, branch)
+				}
+			}
+			keys.AnyOf = filtered
+		}
+	}
 }
 
 // applyPolymorphicOverrides relaxes shapes that custom unmarshalers accept
@@ -178,6 +206,10 @@ func applyPolymorphicOverrides(root *jsonschema.Schema) {
 		}))
 	}
 
+	applyDefinitionPropertyAlternatives(root)
+}
+
+func applyDefinitionPropertyAlternatives(root *jsonschema.Schema) {
 	// Definition properties whose decode hooks or weakly-typed decoding (see
 	// schema.Task.UnmarshalYAML, commandEnvMapDecodeHook, Terminal.IsPagerEnabled)
 	// accept more shapes than the Go field declares.
@@ -191,6 +223,12 @@ func applyPolymorphicOverrides(root *jsonschema.Schema) {
 			// padding/margin: "1 2" string or bare integer shorthand.
 			"padding": {{Type: typeInteger}},
 			"margin":  {{Type: typeInteger}},
+			// query: the http step maps query-string parameters; the artifact step takes search text.
+			"query": {{Type: typeString}},
+		},
+		"WorkflowStep": {
+			// query: preserve the mapping shape for http and scalar search text for artifact steps.
+			"query": {{Type: typeString}, {Ref: yamlFunctionRef}},
 		},
 		"Command": {
 			// env accepts the map form ({KEY: value}) in addition to the list
@@ -373,7 +411,7 @@ func wrapped(s *jsonschema.Schema) *jsonschema.Schema {
 			s.AnyOf = append(s.AnyOf, &jsonschema.Schema{Type: typeNull})
 		}
 		if !anyOfAcceptsYamlFunction(s.AnyOf) {
-			s.AnyOf = append(s.AnyOf, &jsonschema.Schema{Ref: "#/$defs/" + yamlFunctionDef})
+			s.AnyOf = append(s.AnyOf, &jsonschema.Schema{Ref: yamlFunctionRef})
 		}
 		return s
 	case s.Ref == "" && s.Type == "" || s.Type == typeNull:
@@ -393,31 +431,44 @@ func isAnyOfWrapper(s *jsonschema.Schema) bool {
 func authoredAlternatives(s *jsonschema.Schema) []*jsonschema.Schema {
 	alternatives := []*jsonschema.Schema{{Type: typeNull}}
 	if rejectsYamlFunctionString(s) {
-		alternatives = append(alternatives, &jsonschema.Schema{Ref: "#/$defs/" + yamlFunctionDef})
+		alternatives = append(alternatives, &jsonschema.Schema{Ref: yamlFunctionRef})
 	}
 	// String-list fields also accept a scalar string: the loader's
 	// StringToSliceHookFunc coerces `import: "path"` into a one-element list.
-	if s.Type == typeArray && arrayItemsAcceptString(s.Items) {
-		alternatives = append(alternatives, &jsonschema.Schema{Type: typeString})
+	if s.Type == typeArray {
+		if scalar := stringListScalar(s.Items); scalar != nil {
+			alternatives = append(alternatives, scalar)
+		}
 	}
 	return alternatives
 }
 
-// arrayItemsAcceptString reports whether an array's items admit plain strings
-// (directly, or via an anyOf branch added by this generator).
-func arrayItemsAcceptString(items *jsonschema.Schema) bool {
+// stringListScalar describes the comma-separated form accepted by StringToSliceHookFunc.
+// For enumerated items each token must match exactly. An empty string decodes to an empty list.
+func stringListScalar(items *jsonschema.Schema) *jsonschema.Schema {
 	if items == nil {
-		return false
+		return nil
 	}
-	if items.Type == typeString {
-		return true
-	}
-	for _, branch := range items.AnyOf {
-		if branch != nil && branch.Type == typeString {
-			return true
+	if items.Type != typeString {
+		for _, branch := range items.AnyOf {
+			if branch != nil && branch.Type == typeString {
+				return stringListScalar(branch)
+			}
 		}
+		return nil
 	}
-	return false
+	scalar := &jsonschema.Schema{Type: typeString}
+	if len(items.Enum) > 0 {
+		var names []string
+		for _, value := range items.Enum {
+			if name, ok := value.(string); ok {
+				names = append(names, regexp.QuoteMeta(name))
+			}
+		}
+		token := "(?:" + strings.Join(names, "|") + ")"
+		scalar.Pattern = "^(?:" + token + "(?:," + token + ")*)?$"
+	}
+	return scalar
 }
 
 // anyOfAcceptsNull reports whether one of the branches already admits null.
@@ -438,7 +489,7 @@ func anyOfAcceptsYamlFunction(branches []*jsonschema.Schema) bool {
 		if branch == nil {
 			continue
 		}
-		if branch.Ref == "#/$defs/"+yamlFunctionDef {
+		if branch.Ref == yamlFunctionRef {
 			return true
 		}
 		if branch.Type == typeString && !rejectsYamlFunctionString(branch) {
@@ -453,7 +504,7 @@ func anyOfAcceptsYamlFunction(branches []*jsonschema.Schema) bool {
 // already accept it.
 func rejectsYamlFunctionString(s *jsonschema.Schema) bool {
 	if s.Ref != "" {
-		return s.Ref != "#/$defs/"+yamlFunctionDef
+		return s.Ref != yamlFunctionRef
 	}
 	switch s.Type {
 	case typeObject, typeArray, typeBoolean, typeInteger, typeNumber:
@@ -463,4 +514,66 @@ func rejectsYamlFunctionString(s *jsonschema.Schema) bool {
 	default:
 		return false
 	}
+}
+
+// Dynamic configuration-provider names are map keys beside built-in Terraform
+// fields. Reflection skips inline maps, so describe their value schema explicitly.
+func overrideComponentConfigurations(r *jsonschema.Reflector, root *jsonschema.Schema) {
+	terraform := root.Definitions["Terraform"]
+	if terraform == nil {
+		return
+	}
+	reflected := r.Reflect(&schema.ComponentConfiguration{})
+	for name, definition := range reflected.Definitions {
+		root.Definitions[name] = definition
+	}
+	reflected.Definitions = nil
+	reflected.Version = ""
+	reflected.ID = ""
+	root.Definitions["ComponentConfiguration"] = reflected
+	// A mapping opts in when either marker is present. Express presence as the
+	// negation of both markers being absent, without requiring fields in partial
+	// configuration fragments.
+	unclaimed := jsonschema.NewProperties()
+	unclaimed.Set("enabled", jsonschema.FalseSchema)
+	unclaimed.Set("provider", jsonschema.FalseSchema)
+	terraform.AdditionalProperties = &jsonschema.Schema{
+		If:   &jsonschema.Schema{Type: typeObject, Not: &jsonschema.Schema{Properties: unclaimed}},
+		Then: &jsonschema.Schema{Ref: "#/$defs/ComponentConfiguration"},
+	}
+}
+
+// readySchema models a background step's `ready:` readiness check: a pattern matched against
+// the combined output, or a mapping of stdout/stderr/output to a pattern or a list of patterns.
+// It accepts what the decoder accepts (see schema.StepReady): a scalar pattern must not be blank,
+// and a mapping must list at least one pattern across its streams, so `{stdout: [], stderr: ready}`
+// is valid while `{stdout: []}` is not.
+func readySchema() *jsonschema.Schema {
+	minOne := uint64(1)
+	patterns := func(description string) *jsonschema.Schema {
+		return &jsonschema.Schema{Description: description, AnyOf: []*jsonschema.Schema{
+			{Type: typeString},
+			{Type: typeArray, Items: &jsonschema.Schema{Type: typeString}},
+		}}
+	}
+	streams := []string{"stdout", "stderr", "output"}
+	properties := jsonschema.NewProperties()
+	properties.Set(streams[0], patterns("Patterns; stdout must match at least one."))
+	properties.Set(streams[1], patterns("Patterns; stderr must match at least one."))
+	properties.Set(streams[2], patterns("Patterns; stdout followed by stderr must match at least one."))
+	// The mapping must list a pattern: not every stream it sets may be an empty list or null. The
+	// check is a `not` without `required` (partial configs validate standalone), which the
+	// nullable-authoring pass leaves as written, so a null stream never counts as a pattern.
+	maxZero := uint64(0)
+	allEmpty := jsonschema.NewProperties()
+	for _, stream := range streams {
+		allEmpty.Set(stream, &jsonschema.Schema{AnyOf: []*jsonschema.Schema{
+			{Type: typeArray, MaxItems: &maxZero},
+			{Type: typeNull},
+		}})
+	}
+	return &jsonschema.Schema{AnyOf: []*jsonschema.Schema{
+		{Type: typeString, Pattern: `\S`, Description: "Pattern matched against the combined output (stdout then stderr)."},
+		{Type: typeObject, Properties: properties, AdditionalProperties: jsonschema.FalseSchema, MinProperties: &minOne, Not: &jsonschema.Schema{Properties: allEmpty}},
+	}}
 }

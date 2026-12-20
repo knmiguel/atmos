@@ -11,6 +11,7 @@ import (
 	"github.com/cloudposse/atmos/pkg/perf"
 	"github.com/cloudposse/atmos/pkg/schema"
 	stackimports "github.com/cloudposse/atmos/pkg/stack/imports"
+	"github.com/cloudposse/atmos/pkg/stack/manifest"
 	u "github.com/cloudposse/atmos/pkg/utils"
 )
 
@@ -85,31 +86,7 @@ func LoadStackAuthDefaults(atmosConfig *schema.AtmosConfiguration) (map[string]b
 	log.Debug("Loading stack files for auth defaults", "count", len(stackFiles))
 
 	// Collect all defaults with their source files for conflict detection.
-	type defaultSource struct {
-		identity string
-		file     string
-	}
-	var allDefaults []defaultSource
-
-	// Load each file for auth defaults.
-	// Uses the recursive import-following scanner so defaults declared in
-	// imported `_defaults.yaml` files are visible even when those files are
-	// listed in `excluded_paths` (the excluded-paths filter only prevents
-	// standalone processing, not import resolution). This fixes Issue #2293
-	// for multi-stack commands that cannot use the exec-layer merge path.
-	for _, filePath := range stackFiles {
-		// Each top-level stack file gets its own visited set so import cycles
-		// in one file tree don't poison another.
-		visited := make(map[string]bool)
-		fileDefaults, _ := loadAuthWithMetadataScope(filePath, atmosConfig.StacksBaseAbsolutePath, visited, stackimports.MetadataScope{Config: atmosConfig}, atmosConfig.Templates.Settings.Delimiters)
-
-		for identity, isDefault := range fileDefaults {
-			if isDefault {
-				allDefaults = append(allDefaults, defaultSource{identity: identity, file: filePath})
-				log.Debug("Found default identity in stack config", logKeyIdentity, identity, "file", filePath)
-			}
-		}
-	}
+	allDefaults := collectStackAuthDefaults(atmosConfig, stackFiles)
 
 	// If no defaults found, return empty.
 	if len(allDefaults) == 0 {
@@ -141,6 +118,41 @@ func LoadStackAuthDefaults(atmosConfig *schema.AtmosConfiguration) (map[string]b
 	}
 
 	return defaults, nil
+}
+
+type defaultSource struct{ identity, file string }
+
+func collectStackAuthDefaults(atmosConfig *schema.AtmosConfiguration, stackFiles []string) []defaultSource {
+	var allDefaults []defaultSource
+
+	// Load each file for auth defaults.
+	// Uses the recursive import-following scanner so defaults declared in
+	// imported `_defaults.yaml` files are visible even when those files are
+	// listed in `excluded_paths` (the excluded-paths filter only prevents
+	// standalone processing, not import resolution). This fixes Issue #2293
+	// for multi-stack commands that cannot use the exec-layer merge path.
+	for _, filePath := range stackFiles {
+		// Each top-level stack file gets its own visited set so import cycles
+		// in one file tree don't poison another.
+		absPath, err := filepath.Abs(filePath)
+		if err != nil {
+			continue
+		}
+		for _, parsed := range readStackAuthDocuments(absPath, atmosConfig.Templates.Settings.Delimiters) {
+			traversal := authImportTraversal{
+				file: absPath, basePath: atmosConfig.StacksBaseAbsolutePath,
+				visited: map[string]bool{absPath: true}, delimiters: atmosConfig.Templates.Settings.Delimiters,
+			}
+			fileDefaults, _ := authDocumentDefaults(parsed, stackimports.MetadataScope{Config: atmosConfig}, &traversal)
+			for identity, isDefault := range fileDefaults {
+				if isDefault {
+					allDefaults = append(allDefaults, defaultSource{identity: identity, file: filePath})
+				}
+			}
+		}
+	}
+
+	return allDefaults
 }
 
 // getAllStackFiles returns all stack config file paths matching the include patterns
@@ -256,12 +268,16 @@ func loadAuthWithMetadataScope(filePath, stacksBasePath string, visited map[stri
 	}
 	// A file can legitimately be imported again under a different metadata scope.
 	defer delete(visited, absPath)
-	parsed, ok := readStackAuthFile(absPath, delimiters)
-	if !ok {
+	docs := readStackAuthDocuments(absPath, delimiters)
+	if len(docs) != 1 {
 		return nil, schema.StackImportMetadata{}
 	}
+	return authDocumentDefaults(docs[0], scope, &authImportTraversal{file: absPath, basePath: stacksBasePath, visited: visited, delimiters: delimiters})
+}
+
+func authDocumentDefaults(parsed stackAuthFileWithImports, scope stackimports.MetadataScope, traversal *authImportTraversal) (map[string]bool, schema.StackImportMetadata) {
 	result := make(map[string]bool)
-	importedMetadata, err := mergeImportedAuthDefaults(parsed, absPath, stacksBasePath, visited, result, scope, delimiters)
+	importedMetadata, err := mergeImportedAuthDefaults(parsed, result, scope, traversal)
 	if err != nil {
 		return nil, schema.StackImportMetadata{}
 	}
@@ -288,65 +304,70 @@ func markVisited(filePath string, visited map[string]bool) (string, bool) {
 	return absPath, true
 }
 
-// readStackAuthFile reads a YAML stack file and parses its top-level `import:`
-// and `auth:` sections. Returns the parsed struct and true on success, or zero
-// value and false for non-YAML extensions, unreadable files, or parse errors
-// (which often just mean the file contains Go templates).
-func readStackAuthFile(absPath string, delimiters []string) (stackAuthFileWithImports, bool) {
-	var zero stackAuthFileWithImports
-
-	ext := filepath.Ext(absPath)
-	if ext != yamlExt && ext != ymlExt {
-		return zero, false
+// readStackAuthDocuments extracts the sections needed before full stack resolution.
+func readStackAuthDocuments(path string, delimiters []string) []stackAuthFileWithImports {
+	hclFile := manifest.IsHCL(path)
+	ext := filepath.Ext(path)
+	if !hclFile && ext != yamlExt && ext != ymlExt {
+		return nil
 	}
-
-	content, err := os.ReadFile(absPath)
+	content, err := os.ReadFile(path)
 	if err != nil {
-		return zero, false
+		return nil
 	}
+	sources := [][]byte{content}
+	if hclFile {
+		docs, err := manifest.DecodeHCL(path, string(content))
+		if err != nil {
+			return nil
+		}
+		sources = nil
+		for _, doc := range docs {
+			body, err := yaml.Marshal(doc.Config)
+			if err != nil {
+				return nil
+			}
+			sources = append(sources, body)
+		}
+	}
+	return parseStackAuthSources(sources, delimiters)
+}
 
-	var parsed stackAuthFileWithImports
-	if err := yaml.Unmarshal(content, &parsed); err != nil {
-		// Non-fatal: file may contain Go templates that prevent raw YAML parsing.
-		return zero, false
+func parseStackAuthSources(sources [][]byte, delimiters []string) []stackAuthFileWithImports {
+	var result []stackAuthFileWithImports
+	for _, source := range sources {
+		var parsed stackAuthFileWithImports
+		if err := yaml.Unmarshal(source, &parsed); err != nil {
+			return nil
+		}
+		parsed.Metadata = stackimports.ReadMetadata(string(source), delimiters)
+		result = append(result, parsed)
 	}
-	parsed.Metadata = stackimports.ReadMetadata(string(content), delimiters)
-	return parsed, true
+	return result
+}
+
+type authImportTraversal struct {
+	file, basePath string
+	visited        map[string]bool
+	delimiters     []string
 }
 
 // mergeImportedAuthDefaults walks each entry in an `import:` list, recursively
 // loads the imported files' auth defaults, and merges them into `result`.
 // Matches Atmos inheritance order: imported defaults are applied first, then
 // the current file overrides via applyCurrentFileAuthDefaults.
-func mergeImportedAuthDefaults(
-	parsed stackAuthFileWithImports,
-	importingFile, stacksBasePath string,
-	visited map[string]bool,
-	result map[string]bool,
-	scope stackimports.MetadataScope,
-	delimiters []string,
+func mergeImportedAuthDefaults(parsed stackAuthFileWithImports, result map[string]bool,
+	scope stackimports.MetadataScope, traversal *authImportTraversal,
 ) (schema.StackImportMetadata, error) {
 	var whenCtx *condition.Context
 	var importedMetadata schema.StackImportMetadata
 	for _, imp := range parsed.Import {
-		var importObj schema.StackImport
-		if _, isString := imp.(string); !isString {
-			decoded, err := stackimports.DecodeObject(imp)
-			if err != nil {
-				// Invalid conditions cannot introduce auth defaults; normal loading reports the error.
-				log.Debug("Skipping invalid stack auth import", "file", importingFile, "error", err)
-				continue
-			}
-			importObj = decoded
+		importObj, valid := decodeAuthImport(imp, traversal.file)
+		if !valid {
+			continue
 		}
-		if whenCtx == nil && !importObj.When.IsZero() {
-			ctx := stackimports.WhenContext()
-			whenCtx = &ctx
-		}
-		if whenCtx != nil {
-			if err := scope.Activate(whenCtx, importedMetadata, parsed.Metadata); err != nil {
-				return schema.StackImportMetadata{}, err
-			}
+		if err := activateAuthImportScope(&whenCtx, &importObj, scope, importedMetadata, parsed.Metadata); err != nil {
+			return schema.StackImportMetadata{}, err
 		}
 		if !stackimports.IsActive(&importObj, whenCtx) {
 			continue
@@ -355,21 +376,48 @@ func mergeImportedAuthDefaults(
 		if err != nil {
 			return schema.StackImportMetadata{}, err
 		}
-		importedFiles := resolveAuthImportPaths(imp, importingFile, stacksBasePath)
+		importedFiles := resolveAuthImportPaths(imp, traversal.file, traversal.basePath)
 		for _, impFile := range importedFiles {
-			defaults, metadata := loadAuthWithMetadataScope(impFile, stacksBasePath, visited, childScope, delimiters)
+			defaults, metadata := loadAuthWithMetadataScope(impFile, traversal.basePath, traversal.visited, childScope, traversal.delimiters)
 			importedMetadata, err = scope.Merge(importedMetadata, metadata)
 			if err != nil {
 				return schema.StackImportMetadata{}, err
 			}
-			for name, isDefault := range defaults {
-				if isDefault {
-					result[name] = true
-				}
-			}
+			mergeDefaultIdentities(result, defaults)
 		}
 	}
 	return importedMetadata, nil
+}
+
+func activateAuthImportScope(whenCtx **condition.Context, importObj *schema.StackImport, scope stackimports.MetadataScope, imported, current schema.StackImportMetadata) error {
+	if *whenCtx == nil && !importObj.When.IsZero() {
+		ctx := stackimports.WhenContext()
+		*whenCtx = &ctx
+	}
+	if *whenCtx != nil {
+		return scope.Activate(*whenCtx, imported, current)
+	}
+	return nil
+}
+
+func decodeAuthImport(imp any, importingFile string) (schema.StackImport, bool) {
+	if _, isString := imp.(string); isString {
+		return schema.StackImport{}, true
+	}
+	decoded, err := stackimports.DecodeObject(imp)
+	if err != nil {
+		log.Debug("Skipping invalid stack auth import", "file", importingFile, "error", err)
+		return schema.StackImport{}, false
+	}
+	return decoded, true
+}
+
+func mergeDefaultIdentities(result, defaults map[string]bool) {
+	for name, isDefault := range defaults {
+		if isDefault {
+			result[name] = true
+		}
+	}
 }
 
 // applyCurrentFileAuthDefaults applies the default flags declared in the
@@ -493,7 +541,8 @@ func hasAnyDefault(defaults map[string]bool) bool {
 // clearExistingDefaults removes the default flag from all identities in the auth config.
 // This is used when stack config has defaults, which take precedence over atmos.yaml.
 func clearExistingDefaults(authConfig *schema.AuthConfig) {
-	for identityName, identity := range authConfig.Identities {
+	for identityName := range authConfig.Identities {
+		identity := authConfig.Identities[identityName]
 		if identity.Default {
 			identity.Default = false
 			authConfig.Identities[identityName] = identity

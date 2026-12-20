@@ -24,6 +24,7 @@ import (
 	"github.com/cloudposse/atmos/pkg/duration"
 	log "github.com/cloudposse/atmos/pkg/logger"
 	"github.com/cloudposse/atmos/pkg/perf"
+	"github.com/cloudposse/atmos/pkg/policy/guard"
 )
 
 const (
@@ -90,7 +91,7 @@ func Produce(ctx context.Context, mgr types.AuthManager, identityName string, op
 		opt(&o)
 	}
 
-	ctx = auth.ContextWithSkipIntegrations(ctx)
+	ctx = auth.ContextForCredentialProcess(ctx)
 	// Identities that cache their own credentials (aws/user sessions, aws/credential-process helper
 	// output) must honor the requested minimum validity too, not only the cached check below.
 	ctx = types.WithMinCredentialValidity(ctx, o.minValidity)
@@ -261,6 +262,9 @@ func resolveCredentials(ctx context.Context, mgr types.AuthManager, identityName
 // authenticating, and nil when authentication is needed.
 func reusableCachedCredentials(ctx context.Context, mgr types.AuthManager, identityName string, o *options) (*types.AWSCredentials, error) {
 	cached, err := mgr.GetCachedCredentials(ctx, identityName)
+	if guard.IsCredentialPolicyFailure(err) {
+		return nil, err
+	}
 	if err != nil {
 		log.Debug("No valid cached credentials, authenticating", "identity", identityName, "error", err)
 		return nil, nil

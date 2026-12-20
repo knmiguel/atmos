@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	errUtils "github.com/cloudposse/atmos/errors"
 	azureCloud "github.com/cloudposse/atmos/pkg/auth/cloud/azure"
+	"github.com/cloudposse/atmos/pkg/auth/realm"
 	"github.com/cloudposse/atmos/pkg/auth/types"
 	cfg "github.com/cloudposse/atmos/pkg/config"
 	"github.com/cloudposse/atmos/pkg/schema"
@@ -24,6 +28,7 @@ type fakeAuthManager struct {
 	execErr      error
 	whoami       *types.WhoamiInfo
 	authErr      error
+	realm        string
 	gotName      string
 	gotOverrides types.IntegrationOverrides
 }
@@ -41,6 +46,11 @@ func (f *fakeAuthManager) Authenticate(_ context.Context, name string) (*types.W
 	return f.whoami, f.authErr
 }
 
+// GetRealm returns the configured auth realm.
+func (f *fakeAuthManager) GetRealm() realm.RealmInfo {
+	return realm.RealmInfo{Value: f.realm}
+}
+
 // restoreSeams snapshots the package seams and returns a func that restores them.
 func restoreSeams(t *testing.T) {
 	t.Helper()
@@ -50,8 +60,19 @@ func restoreSeams(t *testing.T) {
 	})
 }
 
+// okInitConfig is a config loader seam whose auth config has the azure/aks
+// integrations dev/aks and prod/aks and the azure/acr integration dev/acr.
 func okInitConfig(schema.ConfigAndStacksInfo, bool) (schema.AtmosConfiguration, error) {
-	return schema.AtmosConfiguration{}, nil
+	return aksTestConfig(), nil
+}
+
+// aksTestConfig returns the auth config okInitConfig serves.
+func aksTestConfig() schema.AtmosConfiguration {
+	return schema.AtmosConfiguration{Auth: schema.AuthConfig{Integrations: map[string]schema.Integration{
+		"dev/aks":  {Kind: "azure/aks", Via: &schema.IntegrationVia{Identity: "dev"}},
+		"prod/aks": {Kind: "azure/aks", Via: &schema.IntegrationVia{Identity: "prod"}},
+		"dev/acr":  {Kind: "azure/acr", Via: &schema.IntegrationVia{Identity: "dev"}},
+	}}}
 }
 
 var errBoom = errors.New("boom")
@@ -77,7 +98,7 @@ func TestExecuteAKSUpdateKubeconfigViaIntegration(t *testing.T) {
 			restoreSeams(t)
 
 			initCliConfig = func(schema.ConfigAndStacksInfo, bool) (schema.AtmosConfiguration, error) {
-				return schema.AtmosConfiguration{}, tt.initErr
+				return aksTestConfig(), tt.initErr
 			}
 			fake := &fakeAuthManager{execErr: tt.execErr}
 			newAuthManager = func(*schema.AuthConfig, types.CredentialStore, types.Validator, *schema.ConfigAndStacksInfo, string) (types.AuthManager, error) {
@@ -205,6 +226,102 @@ func TestExecuteAKSUpdateKubeconfigDirect_Success(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "sub-from-creds", gotSub, "subscription should fall back to the identity's subscription")
 	assert.FileExists(t, kubeconfig)
+}
+
+// TestExecuteAKSUpdateKubeconfigDirect_RealmScopesUser verifies that the direct
+// path names the kube user after the auth realm and passes the realm to the
+// exec plugin, as the azure/aks integration does.
+func TestExecuteAKSUpdateKubeconfigDirect_RealmScopesUser(t *testing.T) {
+	restoreSeams(t)
+
+	initCliConfig = okInitConfig
+	newAuthManager = func(*schema.AuthConfig, types.CredentialStore, types.Validator, *schema.ConfigAndStacksInfo, string) (types.AuthManager, error) {
+		return &fakeAuthManager{realm: "acme", whoami: &types.WhoamiInfo{
+			Credentials: &types.AzureCredentials{SubscriptionID: "sub-123"},
+		}}, nil
+	}
+	newAKSClient = func(context.Context, types.ICredentials, string) (azureCloud.AKSClient, error) {
+		return nil, nil
+	}
+	describeCluster = func(_ context.Context, _ azureCloud.AKSClient, sub, rg, name string) (*azureCloud.AKSClusterInfo, error) {
+		return &azureCloud.AKSClusterInfo{
+			Name: name, ResourceGroup: rg, SubscriptionID: sub,
+			ID:       "/subscriptions/" + sub + "/resourceGroups/" + rg + "/providers/Microsoft.ContainerService/managedClusters/" + name,
+			Endpoint: "https://aks.example.test:443", CertificateAuthorityData: base64.StdEncoding.EncodeToString([]byte("test-ca")),
+		}, nil
+	}
+
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, executeAKSUpdateKubeconfigDirect(&aksKubeconfigDirectParams{
+		clusterName: "aks-dev", resourceGroup: "rg-aks-cus", kubeconfigPath: kubeconfig, alias: "dev-aks", identityName: "dev",
+	}))
+
+	config, err := clientcmd.LoadFromFile(kubeconfig)
+	require.NoError(t, err)
+	assert.Equal(t, "atmos-acme-aks-aks-dev-rg-aks-cus-sub-123-dev-e92c4e34", config.Contexts["dev-aks"].AuthInfo)
+	user := config.AuthInfos["atmos-acme-aks-aks-dev-rg-aks-cus-sub-123-dev-e92c4e34"]
+	require.NotNil(t, user)
+	require.NotNil(t, user.Exec)
+	assert.Contains(t, user.Exec.Env, clientcmdapi.ExecEnvVar{Name: "ATMOS_AUTH_REALM", Value: "acme"})
+}
+
+// TestExecuteAKSUpdateKubeconfigDirect_RealmPrefixesDefaultContext verifies
+// that, without an alias, the direct path names the context
+// <realm>/<resource-id> as the azure/aks integration does, and keeps the bare
+// resource ID without a realm.
+func TestExecuteAKSUpdateKubeconfigDirect_RealmPrefixesDefaultContext(t *testing.T) {
+	const resourceID = "/subscriptions/sub-123/resourceGroups/rg-aks-cus/providers/Microsoft.ContainerService/managedClusters/aks-dev"
+	for _, tt := range []struct {
+		name, realm, wantContext, wantUser string
+		writeFailure                       bool
+	}{
+		{name: "no realm", wantContext: resourceID, wantUser: "atmos-aks-aks-dev-rg-aks-cus-sub-123-dev-97954fc1"},
+		{name: "realm", realm: "acme", wantContext: "acme/" + resourceID, wantUser: "atmos-acme-aks-aks-dev-rg-aks-cus-sub-123-dev-e92c4e34"},
+		{name: "kubeconfig parent is a file", writeFailure: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreSeams(t)
+			initCliConfig = okInitConfig
+			newAuthManager = func(*schema.AuthConfig, types.CredentialStore, types.Validator, *schema.ConfigAndStacksInfo, string) (types.AuthManager, error) {
+				return &fakeAuthManager{realm: tt.realm, whoami: &types.WhoamiInfo{
+					Credentials: &types.AzureCredentials{SubscriptionID: "sub-123"},
+				}}, nil
+			}
+			newAKSClient = func(context.Context, types.ICredentials, string) (azureCloud.AKSClient, error) {
+				return nil, nil
+			}
+			describeCluster = func(_ context.Context, _ azureCloud.AKSClient, sub, rg, name string) (*azureCloud.AKSClusterInfo, error) {
+				return &azureCloud.AKSClusterInfo{
+					Name: name, ResourceGroup: rg, SubscriptionID: sub, ID: resourceID,
+					Endpoint: "https://aks.example.test:443", CertificateAuthorityData: base64.StdEncoding.EncodeToString([]byte("test-ca")),
+				}, nil
+			}
+
+			kubeconfig := filepath.Join(t.TempDir(), "config")
+			if tt.writeFailure {
+				// The kubeconfig's parent is a regular file, so it cannot be written.
+				require.NoError(t, os.WriteFile(kubeconfig, []byte("not a directory"), 0o600))
+				kubeconfig = filepath.Join(kubeconfig, "config")
+			}
+			err := executeAKSUpdateKubeconfigDirect(&aksKubeconfigDirectParams{
+				clusterName: "aks-dev", resourceGroup: "rg-aks-cus", kubeconfigPath: kubeconfig, identityName: "dev",
+			})
+			if tt.writeFailure {
+				require.ErrorIs(t, err, errUtils.ErrAKSIntegrationFailed)
+				require.ErrorIs(t, err, errUtils.ErrKubeconfigWrite)
+				return
+			}
+			require.NoError(t, err)
+
+			config, err := clientcmd.LoadFromFile(kubeconfig)
+			require.NoError(t, err)
+			require.Len(t, config.Contexts, 1)
+			require.Contains(t, config.Contexts, tt.wantContext)
+			assert.Equal(t, tt.wantUser, config.Contexts[tt.wantContext].AuthInfo)
+			assert.Equal(t, resourceID, config.Contexts[tt.wantContext].Cluster)
+			assert.Equal(t, tt.wantContext, config.CurrentContext)
+		})
+	}
 }
 
 func TestWriteAKSKubeconfigDirect_ClientAndDescribeErrors(t *testing.T) {

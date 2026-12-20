@@ -4,6 +4,9 @@ commands:
     env: !include cast-defaults.yaml .env.command
     steps:
       - type: shell
+        name: artifacts-publish-and-restore
+        command: atmos casts generate examples artifacts publish-and-restore
+      - type: shell
         name: starlark-focused-examples
         command: atmos casts generate examples starlark
       - type: shell
@@ -114,6 +117,9 @@ commands:
       - type: shell
         name: demo-atlantis-repo-config
         command: atmos casts generate examples demo-atlantis repo-config
+      - type: shell
+        name: starlark-stacks-factory
+        command: atmos casts generate examples starlark-stacks factory
       - type: shell
         name: interactive-workflows-table-and-build
         command: atmos casts generate examples interactive-workflows table-and-build
@@ -226,6 +232,9 @@ commands:
           from cast_checks import assert_no_dumb_term_recordings
           assert_no_dumb_term_recordings()
       - type: shell
+        name: backstage-service-catalog
+        command: atmos casts validate examples backstage service-catalog
+      - type: shell
         name: native-auth-plugins-lifecycle
         command: atmos casts validate examples native-auth-plugins lifecycle
       - type: shell
@@ -330,6 +339,9 @@ commands:
       - type: shell
         name: demo-atlantis-repo-config
         command: atmos casts validate examples demo-atlantis repo-config
+      - type: shell
+        name: starlark-stacks-factory
+        command: atmos casts validate examples starlark-stacks factory
       - type: shell
         name: interactive-workflows-table-and-build
         command: atmos casts validate examples interactive-workflows table-and-build

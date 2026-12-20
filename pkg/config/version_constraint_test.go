@@ -164,6 +164,38 @@ func TestValidateVersionConstraint(t *testing.T) {
 			expectedSentinel: errUtils.ErrInvalidVersionConstraint,
 		},
 
+		// Invalid constraint syntax is fatal even when enforcement is silent.
+		{
+			name:           "invalid constraint syntax with silent enforcement",
+			currentVersion: "2.5.0",
+			constraint: schema.VersionConstraint{
+				Require:     "invalid>>2.0",
+				Enforcement: "silent",
+			},
+			expectError:      true,
+			expectedSentinel: errUtils.ErrInvalidVersionConstraint,
+		},
+		{
+			name:           "invalid constraint syntax with env silent override",
+			currentVersion: "2.5.0",
+			constraint: schema.VersionConstraint{
+				Require:     "invalid>>2.0",
+				Enforcement: "fatal",
+			},
+			envEnforcement:   "silent",
+			expectError:      true,
+			expectedSentinel: errUtils.ErrInvalidVersionConstraint,
+		},
+		{
+			name:           "valid unsatisfied constraint with silent enforcement still passes",
+			currentVersion: "1.0.0",
+			constraint: schema.VersionConstraint{
+				Require:     ">=99.0.0",
+				Enforcement: "silent",
+			},
+			expectError: false,
+		},
+
 		// Custom message included in error.
 		{
 			name:           "custom message included",
@@ -377,7 +409,7 @@ func TestValidateVersionConstraint_ExplicitOverrideWarnings(t *testing.T) {
 
 			var err error
 			if tt.configVersionUse != "" {
-				err = checkConfig(schema.AtmosConfiguration{
+				err = checkConfig(&schema.AtmosConfiguration{
 					Version: schema.Version{
 						Use:        tt.configVersionUse,
 						Constraint: tt.constraint,
@@ -540,7 +572,7 @@ func TestCheckConfig_WithVersionConstraint(t *testing.T) {
 		},
 	}
 
-	err := checkConfig(atmosConfig, false)
+	err := checkConfig(&atmosConfig, false)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, errUtils.ErrVersionConstraint))
 }
@@ -555,6 +587,6 @@ func TestCheckConfig_WithoutVersionConstraint(t *testing.T) {
 		// No version constraint.
 	}
 
-	err := checkConfig(atmosConfig, false)
+	err := checkConfig(&atmosConfig, false)
 	assert.NoError(t, err)
 }

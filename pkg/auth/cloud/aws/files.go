@@ -108,7 +108,7 @@ func withFileLock(ctx context.Context, path string, fn func() error) error {
 	// intentionally best-effort on Windows. Keep the stable sibling lock path.
 	if err := filelock.New(path+".lock").WithExclusive(lockCtx, fn); err != nil {
 		if errors.Is(err, filelock.ErrAcquire) {
-			return fmt.Errorf("%w: %w", ErrFileLockTimeout, err)
+			return errors.Join(ErrFileLockTimeout, errUtils.ErrCacheLocked, err)
 		}
 		return err
 	}
@@ -126,6 +126,9 @@ type AWSFileManager struct {
 func LoadINIFile(path string) (*ini.File, error) {
 	return ini.LoadSources(ini.LoadOptions{
 		IgnoreInlineComment: false,
+		// AWS profile names are literal. The INI default treats dots as
+		// inheritance and can read or overwrite keys in a different profile.
+		ChildSectionDelimiter: "\x00",
 	}, path)
 }
 
@@ -270,6 +273,8 @@ func (m *AWSFileManager) WriteCredentials(providerName, identityName string, cre
 				"profile", identityName,
 				"access_key_prefix", maskAccessKey(creds.AccessKeyID))
 		}
+
+		writePermissionSetTarget(section, creds)
 
 		// Save file with proper permissions.
 		if err := cfg.SaveTo(credentialsPath); err != nil {

@@ -162,6 +162,8 @@ func runStandaloneScript(cmd *cobra.Command, file *script.File) error {
 	processEnv := script.ProcessEnvironment(envpkg.MergeGlobalEnv(os.Environ(), atmosConfig.Env), standaloneSelectionEnv(cmd))
 	vars := runnerstep.NewVariables()
 	vars.SetAtmosConfig(&atmosConfig)
+	// Artifact steps record into one CI report that is written after the script ends, even on failure.
+	defer vars.UseArtifactReport(&atmosConfig)()
 	if err := vars.ApplyTemplateDelimiters(&atmosConfig); err != nil {
 		return err
 	}
@@ -174,10 +176,16 @@ func runStandaloneScript(cmd *cobra.Command, file *script.File) error {
 		Steps:        runnerstep.NewAutomationLibrary(vars, nil),
 		InstallTools: runnerstep.ScriptToolInstaller(&atmosConfig),
 		CI:           ci.NewReporter(&atmosConfig),
-		ParseCommand: standaloneCommandParser(file, streams.Data()),
+		ParseCommand: standaloneCommandParser(file, streams.Data(), withExperimentalMode(atmosConfig.Settings.Experimental)),
 		// SourcePath anchors imports and tracebacks for files; stdin has no source path.
 		Name: name, SourcePath: sourcePath, ProjectRoot: standaloneProjectRoot(),
 		Source: string(source), File: file,
+		ChildEnvironment: func(env []string, stream bool) []string {
+			if !stream {
+				return terminal.ChildColorEnv(env, nil)
+			}
+			return terminal.ChildColorEnv(env, streams.RawUI())
+		},
 		ProcessEnv: processEnv,
 		Stdout:     streams.Data(), Stderr: streams.UI(),
 		ResolveComponent: runnerstep.ScriptComponentResolver(vars),

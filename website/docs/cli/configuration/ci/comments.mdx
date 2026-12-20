@@ -49,6 +49,8 @@ ci:
     Comments are identified by an HTML marker for the command, component, and stack combination,
     so each target gets its own comment that can be updated on subsequent plan runs.
 
+    An empty value selects `upsert`. Any other value is rejected when `atmos.yaml` is loaded.
+
     **Default:** `upsert`
   </dd>
 </dl>
@@ -59,6 +61,14 @@ The [`ci.comment`](/functions/automation/ci.comment) function in a script takes 
 `commit`. With the default `auto`, a run that has a pull request comments on it, and any other run (a `push`, for
 example) comments on the commit. Commit comments need the `contents: write` permission instead of
 `pull-requests: write`. Both kinds are gated by `ci.comments.enabled`.
+
+## Link to the full run
+
+When the CI provider reports a run URL (GitHub Actions, Gitea Actions, or `ATMOS_CI_RUN_URL`, `CI_JOB_URL`, or
+`BUILD_URL` for other systems), each Terraform plan comment ends with a "View full run" link to the run, whose job
+summary and logs hold the complete output. GitHub limits a comment to 65,536 bytes; when a plan comment exceeds it, Atmos
+truncates the body and the truncation notice at the top of the comment links to the run as well. Without a run URL, the
+comment is unchanged.
 
 ## Container image comments
 

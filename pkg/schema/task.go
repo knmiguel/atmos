@@ -84,13 +84,19 @@ type Artifacts struct {
 	// Paths lists glob patterns for this step's expected output files. Named Paths, not Files,
 	// since artifacts aren't always known file-by-file (e.g. a directory glob).
 	Paths []string `yaml:"paths,omitempty" json:"paths,omitempty" mapstructure:"paths"`
+	// Images lists container image references (`registry/repository:tag`) this step is expected
+	// to publish. An image that does not resolve in its registry is a missing artifact, exactly
+	// like a Paths pattern that matches nothing. Unlike Paths, an image is remote state: with no
+	// Inputs declared, existence alone decides freshness and no local checksum record is needed,
+	// so a fresh CI runner skips the step when another run already published the image.
+	Images []string `yaml:"images,omitempty" json:"images,omitempty" mapstructure:"images"`
 }
 
 // Preconditions declares tools that must already be on PATH for this step's work to be considered
 // already satisfied -- a lighter, inline, single-step-skip variant of the type: require/assert
 // step's hard preconditions gate (see pkg/runner/step/require.go), not a new concept. Deliberately
-// not named Expect: Task/WorkflowStep already has an unrelated Expect *HTTPExpect field (the
-// type: http step's post-hoc success criteria), and even without that collision, expect: is
+// not named Expect: Task/WorkflowStep already has an unrelated Expect *Expect field (the
+// post-hoc success criteria of http and shell steps), and even without that collision, expect: is
 // established elsewhere (HTTP step, CLI test-runner) as a post-hoc outcome assertion, whereas
 // this is a pre-hoc gate checked before the step runs. Plural, matching Inputs/Artifacts/
 // Dependencies: the block can hold multiple check kinds (currently Tools; more may follow).
@@ -229,13 +235,16 @@ type Task struct {
 	Code int `yaml:"code,omitempty" json:"code,omitempty" mapstructure:"code"` // Exit code for exit step type.
 
 	// HTTP step type fields (type: http; also accepts the alias type: webhook).
-	URL     string            `yaml:"url,omitempty" json:"url,omitempty" mapstructure:"url"`             // Request URL (required, supports templates).
-	Method  string            `yaml:"method,omitempty" json:"method,omitempty" mapstructure:"method"`    // HTTP method/verb: GET (default), POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
-	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty" mapstructure:"headers"` // Request headers (supports templates).
-	Query   map[string]string `yaml:"query,omitempty" json:"query,omitempty" mapstructure:"query"`       // Query-string parameters (supports templates).
-	Body    string            `yaml:"body,omitempty" json:"body,omitempty" mapstructure:"body"`          // Raw request body (supports templates); mutually exclusive with form.
-	Form    map[string]string `yaml:"form,omitempty" json:"form,omitempty" mapstructure:"form"`          // Form/JSON body params; mutually exclusive with body.
-	Expect  *HTTPExpect       `yaml:"expect,omitempty" json:"expect,omitempty" mapstructure:"expect"`    // Success criteria; defaults to any 2xx.
+	URL          string            `yaml:"url,omitempty" json:"url,omitempty" mapstructure:"url"`                               // Request URL (required, supports templates).
+	Method       string            `yaml:"method,omitempty" json:"method,omitempty" mapstructure:"method"`                      // HTTP method/verb: GET (default), POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
+	Headers      map[string]string `yaml:"headers,omitempty" json:"headers,omitempty" mapstructure:"headers"`                   // Request headers (supports templates).
+	Query        map[string]string `yaml:"query,omitempty" json:"query,omitempty" mapstructure:"query"`                         // Query-string parameters (supports templates).
+	Body         string            `yaml:"body,omitempty" json:"body,omitempty" mapstructure:"body"`                            // Raw request body (supports templates); mutually exclusive with form.
+	Form         map[string]string `yaml:"form,omitempty" json:"form,omitempty" mapstructure:"form"`                            // Form/JSON body params; mutually exclusive with body.
+	Expect       *Expect           `yaml:"expect,omitempty" json:"expect,omitempty" mapstructure:"expect"`                      // Success criteria: HTTP status/response, or command stdout/stderr/output.
+	ResponseFile string            `yaml:"response_file,omitempty" json:"response_file,omitempty" mapstructure:"response_file"` // Path that receives the streamed response body (relative to the working directory); replaced only when the request succeeds.
+	Checksum     string            `yaml:"checksum,omitempty" json:"checksum,omitempty" mapstructure:"checksum"`                // Expected digest of the response_file body as <algorithm>:<hex> (md5, sha1, sha256, or sha512).
+	Check        *bool             `yaml:"check,omitempty" json:"check,omitempty" mapstructure:"check"`                         // Whether an unexpected status or transport error fails the step (default true); false returns it as the result.
 
 	// Cast step and session action fields.
 	Mode        string        `yaml:"mode,omitempty" json:"mode,omitempty" mapstructure:"mode"`                         // Cast mode: steps or session.
@@ -290,6 +299,28 @@ type Task struct {
 	// permission bits. See docs/prd/archive-step.md.
 	Mtime string `yaml:"mtime,omitempty" json:"mtime,omitempty" mapstructure:"mtime"`
 
+	// Artifact step fields (type: artifact). Action, Source, and Destination reuse the container,
+	// workdir/archive, and archive fields; Source must be a plain string path for this step. The
+	// step's own Name, Output, and Artifacts keep their runner meaning: the artifact's name is
+	// ArtifactName, its kind ArtifactKind. A list or search step's scalar `query:` is SearchQuery.
+
+	Repository     string                `yaml:"repository,omitempty" json:"repository,omitempty" mapstructure:"repository"`                                 // Configured artifact repository alias.
+	ArtifactName   string                `yaml:"artifact_name,omitempty" json:"artifact_name,omitempty" mapstructure:"artifact_name"`                        // Artifact name (publish; list restricts to one name).
+	Version        string                `yaml:"version,omitempty" json:"version,omitempty" mapstructure:"version"`                                          // Artifact version (publish).
+	ArtifactKind   string                `yaml:"artifact_kind,omitempty" json:"artifact_kind,omitempty" mapstructure:"artifact_kind"`                        // Artifact kind (publish); defaults to files.
+	Force          bool                  `yaml:"force,omitempty" json:"force,omitempty" mapstructure:"force"`                                                // Replace conflicting state (publish, pull, copy).
+	ArtifactDryRun bool                  `yaml:"dry_run,omitempty" json:"dry_run,omitempty" mapstructure:"dry_run"`                                          // Validate and plan a publication without writing. Distinct from DryRun, which executors set.
+	Metadata       *ArtifactStepMetadata `yaml:"metadata,omitempty" json:"metadata,omitempty" mapstructure:"metadata"`                                       // Publish metadata (labels).
+	Labels         any                   `yaml:"labels,omitempty" json:"labels,omitempty" mapstructure:"labels" jsonschema:"oneof_type=string;array;object"` // List and search label selectors: a key=value string, a list of them, or a mapping.
+	Readme         string                `yaml:"readme,omitempty" json:"readme,omitempty" mapstructure:"readme"`                                             // README path, relative to the publish source directory.
+	Changelog      string                `yaml:"changelog,omitempty" json:"changelog,omitempty" mapstructure:"changelog"`                                    // CHANGELOG path, relative to the publish source directory.
+	Ref            string                `yaml:"ref,omitempty" json:"ref,omitempty" mapstructure:"ref"`                                                      // Artifact reference: name:version or name@sha256:<digest>.
+	From           string                `yaml:"from,omitempty" json:"from,omitempty" mapstructure:"from"`                                                   // Copy source repository alias.
+	To             string                `yaml:"to,omitempty" json:"to,omitempty" mapstructure:"to"`                                                         // Copy destination repository alias.
+	Document       string                `yaml:"document,omitempty" json:"document,omitempty" mapstructure:"document"`                                       // Document to show: readme or changelog.
+	SearchQuery    string                `yaml:"-" json:"search_query,omitempty" mapstructure:"search_query"`                                                // Search text, decoded from a scalar `query:`.
+	Refresh        bool                  `yaml:"refresh,omitempty" json:"refresh,omitempty" mapstructure:"refresh"`                                          // Bypass cached discovery snapshots (list, search).
+
 	// Require step type fields (type: require; also accepts the alias type: assert).
 	// The step is a read-only preconditions gate: it never mutates PATH or the environment.
 	Tools []string `yaml:"tools,omitempty" json:"tools,omitempty" mapstructure:"tools"` // Executables that must be found on PATH (supports templates).
@@ -330,6 +361,11 @@ type Task struct {
 	// boolean-valued `background:` key); a string-valued `background:` sets the style color.
 	// In v1 the validator accepts `background: true` only on `type: container` steps.
 	BackgroundAsync bool `yaml:"-" json:"background_async,omitempty" mapstructure:"background_async"`
+	// Ready is the readiness check of a `background: true` shell step: a pattern matched against
+	// the combined output, or a mapping of stdout/stderr/output to patterns. The step is ready the
+	// first time its output matches; `wait`, `wait-all`, and the implicit gate before the next
+	// foreground step block until then. Without it, a background step is ready once started.
+	Ready *StepReady `yaml:"ready,omitempty" json:"ready,omitempty" mapstructure:"ready"`
 	// For lists the background step name(s) a `wait`/`cancel` action step targets.
 	For []string `yaml:"-" json:"for,omitempty" mapstructure:"for"`
 
@@ -368,6 +404,8 @@ func (task *Task) UnmarshalYAML(value *yaml.Node) error {
 		color:     &task.Background,
 		forList:   &task.For,
 		steps:     &task.Steps,
+		query:     &task.Query,
+		search:    &task.SearchQuery,
 		generic:   &task.With,
 		container: containerActionTargets{Build: &task.Build, Run: &task.Run, Push: &task.Push, Inspect: &task.Inspect},
 	})
@@ -530,13 +568,16 @@ func (task *Task) ToWorkflowStep() WorkflowStep {
 		Code: task.Code,
 
 		// HTTP step type fields.
-		URL:     task.URL,
-		Method:  task.Method,
-		Headers: task.Headers,
-		Query:   task.Query,
-		Body:    task.Body,
-		Form:    task.Form,
-		Expect:  task.Expect,
+		URL:          task.URL,
+		Method:       task.Method,
+		Headers:      task.Headers,
+		Query:        task.Query,
+		Body:         task.Body,
+		Form:         task.Form,
+		Expect:       task.Expect,
+		ResponseFile: task.ResponseFile,
+		Checksum:     task.Checksum,
+		Check:        task.Check,
 
 		// Cast step and session action fields.
 		Mode:        task.Mode,
@@ -573,6 +614,24 @@ func (task *Task) ToWorkflowStep() WorkflowStep {
 		Exclude:     task.Exclude,
 		Mtime:       task.Mtime,
 
+		// Artifact step fields.
+		Repository:     task.Repository,
+		ArtifactName:   task.ArtifactName,
+		Version:        task.Version,
+		ArtifactKind:   task.ArtifactKind,
+		Force:          task.Force,
+		ArtifactDryRun: task.ArtifactDryRun,
+		Metadata:       task.Metadata,
+		Labels:         task.Labels,
+		Readme:         task.Readme,
+		Changelog:      task.Changelog,
+		Ref:            task.Ref,
+		From:           task.From,
+		To:             task.To,
+		Document:       task.Document,
+		SearchQuery:    task.SearchQuery,
+		Refresh:        task.Refresh,
+
 		// S3 upload step fields.
 		Target: task.Target,
 
@@ -598,6 +657,7 @@ func (task *Task) ToWorkflowStep() WorkflowStep {
 		Fail:            task.Fail,
 		BackgroundAsync: task.BackgroundAsync,
 		For:             task.For,
+		Ready:           task.Ready,
 
 		DryRun: task.DryRun,
 	}
@@ -696,13 +756,16 @@ func TaskFromWorkflowStep(step *WorkflowStep) Task {
 		Code: step.Code,
 
 		// HTTP step type fields.
-		URL:     step.URL,
-		Method:  step.Method,
-		Headers: step.Headers,
-		Query:   step.Query,
-		Body:    step.Body,
-		Form:    step.Form,
-		Expect:  step.Expect,
+		URL:          step.URL,
+		Method:       step.Method,
+		Headers:      step.Headers,
+		Query:        step.Query,
+		Body:         step.Body,
+		Form:         step.Form,
+		Expect:       step.Expect,
+		ResponseFile: step.ResponseFile,
+		Checksum:     step.Checksum,
+		Check:        step.Check,
 
 		// Cast step and session action fields.
 		Mode:        step.Mode,
@@ -739,6 +802,24 @@ func TaskFromWorkflowStep(step *WorkflowStep) Task {
 		Exclude:     step.Exclude,
 		Mtime:       step.Mtime,
 
+		// Artifact step fields.
+		Repository:     step.Repository,
+		ArtifactName:   step.ArtifactName,
+		Version:        step.Version,
+		ArtifactKind:   step.ArtifactKind,
+		Force:          step.Force,
+		ArtifactDryRun: step.ArtifactDryRun,
+		Metadata:       step.Metadata,
+		Labels:         step.Labels,
+		Readme:         step.Readme,
+		Changelog:      step.Changelog,
+		Ref:            step.Ref,
+		From:           step.From,
+		To:             step.To,
+		Document:       step.Document,
+		SearchQuery:    step.SearchQuery,
+		Refresh:        step.Refresh,
+
 		// S3 upload step fields.
 		Target: step.Target,
 
@@ -764,6 +845,7 @@ func TaskFromWorkflowStep(step *WorkflowStep) Task {
 		Fail:            step.Fail,
 		BackgroundAsync: step.BackgroundAsync,
 		For:             step.For,
+		Ready:           step.Ready,
 
 		DryRun: step.DryRun,
 	}
@@ -951,6 +1033,7 @@ func applyTaskPolymorphicMap(m map[string]any, task *Task, index int) error {
 
 // normalizeTaskMap prepares structured output, prompts, and nested steps.
 func normalizeTaskMap(m map[string]any, task *Task, index int) (map[string]any, error) {
+	m = normalizeSearchQueryMap(m)
 	m, err := normalizeTaskOutputMap(m, task)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode task output at index %d: %w", index, err)
@@ -963,7 +1046,7 @@ func normalizeTaskMap(m map[string]any, task *Task, index int) (map[string]any, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode task steps at index %d: %w", index, err)
 	}
-	return m, nil
+	return normalizeExpectValue(normalizeReadyValue(m)), nil
 }
 
 // decodeTaskFields decodes ordinary fields and keeps validation failures local to the task.
@@ -1111,7 +1194,7 @@ func stringifyTaskMap(item any) (map[string]any, bool) {
 
 func normalizeWorkflowStepMap(m map[string]any) (map[string]any, error) {
 	copied := make(map[string]any, len(m))
-	for key, val := range m {
+	for key, val := range normalizeSearchQueryMap(m) {
 		copied[key] = val
 	}
 	if mapHasKey(copied, "cursor") {
@@ -1139,7 +1222,7 @@ func normalizeWorkflowStepMap(m map[string]any) (map[string]any, error) {
 		}
 		copied[taskMapKeySteps] = normalizedSteps
 	}
-	return copied, nil
+	return normalizeExpectValue(normalizeReadyValue(copied)), nil
 }
 
 func normalizeTaskPromptMap(m map[string]any, task *Task) (map[string]any, error) {

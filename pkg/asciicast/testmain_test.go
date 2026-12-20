@@ -24,6 +24,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if delay, err := time.ParseDuration(os.Getenv("_ATMOS_ASCIICAST_STARTUP_DELAY")); err == nil {
+		time.Sleep(delay)
+	}
 	if os.Getenv(asciicastHelperEnv) == "1" {
 		runAsciicastToolHelper()
 		os.Exit(0)
@@ -51,6 +54,13 @@ func runAsciicastExecHelper(mode string) {
 		os.Exit(3)
 	case "sleep":
 		time.Sleep(2 * time.Second)
+	case "credential-profile", "credential-session":
+		if os.WriteFile(os.Getenv("ATMOS_CAST_CREDENTIAL_TEST_MARKER"), []byte(os.Getenv("AWS_PROFILE")), 0o600) != nil {
+			os.Exit(2)
+		}
+		if mode == "credential-session" {
+			runAsciicastSessionHelper()
+		}
 	}
 }
 

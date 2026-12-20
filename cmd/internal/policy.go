@@ -12,6 +12,7 @@ import (
 	"github.com/cloudposse/atmos/pkg/perf"
 	"github.com/cloudposse/atmos/pkg/policy"
 	"github.com/cloudposse/atmos/pkg/policy/admission"
+	"github.com/cloudposse/atmos/pkg/policy/guard"
 )
 
 // CheckEarlyCommandAdmission covers built-ins before project initialization or
@@ -31,6 +32,7 @@ func CheckEarlyCommandAdmission(root *cobra.Command, args []string) error {
 	if err != nil || !command.Runnable() {
 		return nil
 	}
+	admission.SetCommandPath(PolicyCommandPath(command))
 	return checkCommandAdmission(root, command, args)
 }
 
@@ -42,6 +44,8 @@ func installCommandAdmission(root *cobra.Command) func() {
 	var visit func(*cobra.Command)
 	visit = func(command *cobra.Command) {
 		if command.Runnable() {
+			originalContext := command.Context()
+			restores = append(restores, func() { command.SetContext(originalContext) })
 			if command.Args == nil && !command.HasParent() && command.HasSubCommands() {
 				// Find uses a nil root Args validator to reject unknown commands
 				// before execution and usage rendering. Keep that sentinel intact.
@@ -71,6 +75,7 @@ func installRootAdmission(root *cobra.Command) func() {
 	originalE, original := root.PersistentPreRunE, root.PersistentPreRun
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		if cmd == root {
+			bindPolicyCommandPath(cmd)
 			if err := checkCommandAdmission(root, cmd, args); err != nil {
 				return err
 			}
@@ -93,6 +98,7 @@ func admittedCommandArgs(root *cobra.Command, original cobra.PositionalArgs) cob
 		if err := checkCommandAdmission(root, cmd, append(slices.Clone(args), compat.GetSeparated()...)); err != nil {
 			return err
 		}
+		bindPolicyCommandPath(cmd)
 		if original != nil {
 			return original(cmd, args)
 		}
@@ -100,15 +106,27 @@ func admittedCommandArgs(root *cobra.Command, original cobra.PositionalArgs) cob
 	}
 }
 
+// policyCommandPath returns the canonical command path policies see, without the
+// root command name. Native aliases use the canonical path.
+func policyCommandPath(root, cmd *cobra.Command) string {
+	if canonical := cmd.Annotations["policy-command"]; canonical != "" {
+		return canonical
+	}
+	return strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
+}
+
+// PolicyCommandPath returns the canonical command path of cmd as policy path fields,
+// such as ["secret", "shell"], for inputs that carry a command path.
+func PolicyCommandPath(cmd *cobra.Command) []string {
+	return strings.Fields(policyCommandPath(cmd.Root(), cmd))
+}
+
 // checkCommandAdmission evaluates command policies. The args are only used to derive
 // the normalized destroy boolean; their values are never part of the policy input.
 func checkCommandAdmission(root, cmd *cobra.Command, args []string) error {
-	path := strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
-	if canonical := cmd.Annotations["policy-command"]; canonical != "" {
-		path = canonical
-	}
+	path := policyCommandPath(root, cmd)
 	fields := strings.Fields(path)
-	data, err := json.Marshal(policy.CommandInput{Path: fields, Command: path, Destroy: policy.IsDestroyInvocation(fields, args)})
+	data, err := json.Marshal(policy.CommandInput{CommandPath: fields, Path: fields, Command: path, Destroy: policy.IsDestroyInvocation(fields, args)})
 	if err != nil {
 		return err
 	}
@@ -117,4 +135,24 @@ func checkCommandAdmission(root, cmd *cobra.Command, args []string) error {
 		ctx = context.Background()
 	}
 	return admission.Check(ctx, &policy.Request{Kind: policy.Command, Input: data})
+}
+
+// BeginNestedCommandAdmission applies normal command admission and scopes
+// credential attribution for a synchronous dispatch that bypasses Cobra.
+func BeginNestedCommandAdmission(cmd *cobra.Command, args []string) (func(), error) {
+	if err := checkCommandAdmission(cmd.Root(), cmd, args); err != nil {
+		return nil, err
+	}
+	return bindPolicyCommandPath(cmd), nil
+}
+
+func bindPolicyCommandPath(cmd *cobra.Command) func() {
+	path := PolicyCommandPath(cmd)
+	previous := cmd.Context()
+	cmd.SetContext(guard.WithCommandPath(previous, path))
+	restore := admission.SetCommandPath(path)
+	return func() {
+		cmd.SetContext(previous)
+		restore()
+	}
 }

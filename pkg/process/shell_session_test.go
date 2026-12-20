@@ -192,6 +192,23 @@ func TestRunShellSession_InteractiveSuspendsInterruptExit(t *testing.T) {
 	assert.False(t, signals.InterruptExitSuspended(), "suspension must be released when the session ends")
 }
 
+func TestRunShellSession_InteractiveKeepsInterruptActiveDuringAdmission(t *testing.T) {
+	require.False(t, signals.InterruptExitSuspended())
+	denied := errors.New("test launch denied")
+
+	err := RunShellSession(t.Context(), &ShellSessionSpec{
+		Command:     "echo unexpected",
+		Interactive: true,
+		Launch: func(context.Context, []string, func([]string) error) error {
+			assert.False(t, signals.InterruptExitSuspended(), "Ctrl-C must still interrupt admission")
+			return denied
+		},
+	})
+
+	require.ErrorIs(t, err, denied)
+	assert.False(t, signals.InterruptExitSuspended())
+}
+
 func TestRunShellSession_PTYExitCode(t *testing.T) {
 	if !pty.IsSupported() {
 		t.Skipf("PTY not supported on %s", runtime.GOOS)
@@ -234,10 +251,12 @@ func TestRunSessionAttachedWarnsWhenMaskingEnabled(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 
-	cmd := exec.Command(exe, "-test.run=TestShellSessionHelper", "--", "sleep", "1ms")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=TestShellSessionHelper", "--", "sleep", "1ms")
 	cmd.Env = os.Environ()
 
-	err = runSessionAttached(cmd, &ShellSessionSpec{EnableMasking: true})
+	err = runSessionAttached(ctx, cmd, &ShellSessionSpec{EnableMasking: true}, cancel)
 	require.NoError(t, err)
 }
 
@@ -263,12 +282,14 @@ func TestRunSessionAttachedWarnsWhenTTYRequested(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 
-	cmd := exec.Command(exe, "-test.run=TestShellSessionHelper", "--", "sleep", "1ms")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=TestShellSessionHelper", "--", "sleep", "1ms")
 	cmd.Env = os.Environ()
 
 	// TTY requested but running through the attached fallback: the loss of
 	// masking is unexpected, so the visible warning branch fires.
-	err = runSessionAttached(cmd, &ShellSessionSpec{TTY: true, EnableMasking: true})
+	err = runSessionAttached(ctx, cmd, &ShellSessionSpec{TTY: true, EnableMasking: true}, cancel)
 	require.NoError(t, err)
 }
 

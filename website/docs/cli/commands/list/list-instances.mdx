@@ -86,6 +86,22 @@ The `atmos list instances` command displays all component instances defined acro
   <dd>Skip executing a specific YAML function in the Atmos stack manifests when processing stacks. Repeat the flag to skip multiple functions (for example, `--skip terraform.state --skip terraform.output`). Useful with `--upload` to bypass backend-resolving functions while leaving other YAML functions like `!template` enabled.<br/>Environment variable: `ATMOS_SKIP`</dd>
 </dl>
 
+## Component type and engine
+
+The default columns are `Component`, `Stack`, `Type`, and `Engine`. Terragrunt units
+executed natively have type `terraform` and engine `terraform` or `opentofu`, based
+on the selected executor. The HCL configuration format does not determine the engine.
+Inventory reads the resolved configuration without launching the executor.
+
+Use `.component_type` and `.engine` in custom column templates. JSON, YAML, CSV,
+and TSV output use the selected columns too. Explicit CLI and configuration column
+overrides remain authoritative. Editions before `2026-11-21` retain the historical
+`Component`, `Stack` defaults.
+
+```shell
+atmos list instances --columns 'Component={{ .component }},Stack={{ .stack }},Type={{ .component_type }},Engine={{ .engine }}'
+```
+
 ## Examples
 
 List all instances (rendered as a table by default):
@@ -262,7 +278,7 @@ The import chain is shown from most specific (top) to most general (bottom), ref
 
 ## Matrix Format for CI/CD
 
-The `matrix` format produces GitHub Actions-compatible JSON for driving parallel CI/CD jobs. It outputs the same `{"include":[...]}` structure as [`atmos describe affected --format=matrix`](/cli/commands/describe/affected), but includes all instances rather than only changed ones.
+The `matrix` format produces GitHub Actions-compatible JSON for driving parallel CI/CD jobs. It outputs the same `{"include":[...]}` structure as [`atmos describe affected --format=matrix`](/cli/commands/describe/affected), but includes all instances rather than only changed ones. Abstract components (`metadata.type: abstract`) and disabled components (`metadata.enabled: false`) are left out, because they are never deployed.
 
 Each entry contains `stack`, `component`, `component_path`, and `component_type`:
 

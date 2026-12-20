@@ -9,17 +9,17 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/hashicorp/terraform-config-inspect/tfconfig"
 
 	errUtils "github.com/cloudposse/atmos/errors"
 	auth "github.com/cloudposse/atmos/pkg/auth"
 	authdeferred "github.com/cloudposse/atmos/pkg/auth/deferred"
+	componentcfg "github.com/cloudposse/atmos/pkg/component"
+	terraformcomponent "github.com/cloudposse/atmos/pkg/component/terraform"
 	"github.com/cloudposse/atmos/pkg/component/typedetect"
 	cfg "github.com/cloudposse/atmos/pkg/config"
 	"github.com/cloudposse/atmos/pkg/deferred"
@@ -28,7 +28,9 @@ import (
 	log "github.com/cloudposse/atmos/pkg/logger"
 	"github.com/cloudposse/atmos/pkg/perf"
 	"github.com/cloudposse/atmos/pkg/schema"
+	"github.com/cloudposse/atmos/pkg/template/delimiters"
 	tfbackend "github.com/cloudposse/atmos/pkg/terraform/backend"
+	"github.com/cloudposse/atmos/pkg/terraform/inspect"
 	tfoutput "github.com/cloudposse/atmos/pkg/terraform/output"
 	u "github.com/cloudposse/atmos/pkg/utils"
 	"github.com/cloudposse/atmos/pkg/version/manager"
@@ -74,52 +76,6 @@ func getStackManifestName(stackSection any) string {
 		}
 	}
 	return ""
-}
-
-// normalizedComponentConfig returns the fields that determine a component's
-// effective configuration. Atmos adds the omitted fields while resolving a
-// component; they identify the source manifest or describe output, rather than
-// changing what the component executes.
-func normalizedComponentConfig(componentConfig map[string]any) map[string]any {
-	sourceSpecificFields := map[string]struct{}{
-		"atmos_cli_config": {},
-		"atmos_stack":      {},
-		"stack":            {},
-		"atmos_stack_file": {},
-		"atmos_manifest":   {},
-		sourcesSectionName: {},
-		"imports":          {},
-		"deps_all":         {},
-		"deps":             {},
-	}
-
-	normalized := make(map[string]any, len(componentConfig))
-	for key, value := range componentConfig {
-		if _, sourceSpecific := sourceSpecificFields[key]; !sourceSpecific {
-			normalized[key] = value
-		}
-	}
-
-	return normalized
-}
-
-// componentConfigsEqual reports whether every resolved candidate has the same
-// effective component configuration. It intentionally disregards the parent
-// stack file and other provenance-only fields so a component imported through
-// multiple top-level manifests remains usable.
-func componentConfigsEqual(componentConfigs []map[string]any) bool {
-	if len(componentConfigs) < 2 {
-		return true
-	}
-
-	first := normalizedComponentConfig(componentConfigs[0])
-	for _, componentConfig := range componentConfigs[1:] {
-		if !reflect.DeepEqual(first, normalizedComponentConfig(componentConfig)) {
-			return false
-		}
-	}
-
-	return true
 }
 
 // ProcessComponentConfig processes component config sections.
@@ -197,11 +153,11 @@ func processComponentConfig(
 	}
 
 	if componentTypeSection, ok = componentsSection[componentType].(map[string]any); !ok {
-		return fmt.Errorf("'components.%s' section is missing in the stack manifest '%s'", componentType, stack)
+		return componentLookupMissError{fmt.Sprintf("%q section is missing in the stack manifest %q", "components."+componentType, stack)}
 	}
 
 	if componentSection, ok = componentTypeSection[component].(map[string]any); !ok {
-		return fmt.Errorf("no config found for the component '%s' in the stack manifest '%s'", component, stack)
+		return componentLookupMissError{fmt.Sprintf("no config found for the component %q in the stack manifest %q", component, stack)}
 	}
 
 	// Shallow-clone the component section so top-level mutations by downstream code
@@ -454,7 +410,7 @@ func FindStacksMap(atmosConfig *schema.AtmosConfiguration, ignoreMissingFiles bo
 	defer perf.Track(atmosConfig, "exec.FindStacksMap")()
 
 	// Skip cache when provenance tracking is enabled, as we need to capture merge context and positions during processing.
-	if !atmosConfig.TrackProvenance {
+	if !atmosConfig.TrackProvenance && atmosConfig.ComponentConfigurations == nil && len(atmosConfig.ScriptStacks) == 0 {
 		// Generate cache key.
 		cacheKey := getFindStacksMapCacheKey(atmosConfig, ignoreMissingFiles)
 
@@ -485,8 +441,12 @@ func FindStacksMap(atmosConfig *schema.AtmosConfiguration, ignoreMissingFiles bo
 		return nil, nil, nil, err
 	}
 
+	if err := mergeConfigurationStacks(atmosConfig, stacksMap, rawStackConfigs, deferredContexts); err != nil {
+		return nil, nil, nil, err
+	}
+
 	// Cache the result only when provenance tracking is disabled.
-	if !atmosConfig.TrackProvenance {
+	if !atmosConfig.TrackProvenance && atmosConfig.ComponentConfigurations == nil && len(atmosConfig.ScriptStacks) == 0 {
 		cacheKey := getFindStacksMapCacheKey(atmosConfig, ignoreMissingFiles)
 		findStacksMapCacheMu.Lock()
 		findStacksMapCache[cacheKey] = &findStacksMapCacheEntry{
@@ -630,7 +590,7 @@ func findComponentInStacks(
 		// Check if user's requested stack matches the canonical name.
 		stackMatches := candidateInfo.Stack == canonicalStackName
 
-		if stackMatches {
+		if stackMatches && !shadowedScriptComponent(atmosConfig, canonicalStackName, stackManifestName) {
 			candidateInfo.StackFile = stackName
 			// Set StackManifestName if the stack has an explicit name.
 			if stackManifestName != "" {
@@ -666,7 +626,7 @@ func findComponentInStacks(
 		foundStacks = append(foundStacks, candidate.stackFile)
 	}
 
-	if !componentConfigsEqual(componentConfigs) {
+	if !componentcfg.ConfigsEqual(componentConfigs) {
 		return len(candidates), foundStacks, candidates[0].info, stackNameMappings, nil, nil
 	}
 
@@ -1127,6 +1087,12 @@ func processStacks(
 	configAndStacksInfo.ComponentSection["deps"] = componentDeps
 	configAndStacksInfo.ComponentSection["deps_all"] = componentDepsAll
 
+	// Admission runs before workspace and integration name templates: a template
+	// can read an identity-backed store, and a failure there must not mask a denial.
+	if err := enforceComponentAdmission(atmosConfig, &configAndStacksInfo); err != nil {
+		return configAndStacksInfo, err
+	}
+
 	// Terraform workspace.
 	workspace, err := BuildTerraformWorkspace(atmosConfig, configAndStacksInfo)
 	if err != nil {
@@ -1136,16 +1102,12 @@ func processStacks(
 	configAndStacksInfo.TerraformWorkspace = workspace
 	configAndStacksInfo.ComponentSection["workspace"] = workspace
 
-	// Spacelift stack and Atlantis project names must be set before template
+	// Terraform integration names must be set before template
 	// processing below: stack-level defaults (e.g. `tags.spacelift_stack:
 	// "{{ .spacelift_stack }}"`) reference them by name, and the template context
 	// is a snapshot of ComponentSection taken before templates run. Computing them
 	// here (instead of after templates) doesn't lose any information.
-	if err := computeSpaceliftAndAtlantisNames(atmosConfig, &configAndStacksInfo); err != nil {
-		return configAndStacksInfo, err
-	}
-
-	if err := enforceComponentAdmission(atmosConfig, &configAndStacksInfo); err != nil {
+	if err := terraformNames.SetComponent(atmosConfig, &configAndStacksInfo); err != nil {
 		return configAndStacksInfo, err
 	}
 
@@ -1185,7 +1147,7 @@ func processStacks(
 		}
 		componentSectionStr, err := atmosYaml.ConvertToYAMLPreservingDelimiters(
 			templateInput,
-			effectiveComponentTemplateDelimiters(atmosConfig, &settingsSectionStruct),
+			delimiters.ForComponent(atmosConfig, &settingsSectionStruct),
 		)
 		if err != nil {
 			return configAndStacksInfo, err
@@ -1226,7 +1188,7 @@ func processStacks(
 				templateContext: componentTemplateContext, onWarning: onWarning,
 			})
 		} else if err == nil {
-			componentSectionConverted, err = u.UnmarshalYAML[schema.AtmosSectionMapType](componentSectionProcessed)
+			componentSectionConverted, err = atmosYaml.UnmarshalWithSources[schema.AtmosSectionMapType](componentSectionProcessed)
 		}
 		if err != nil {
 			if !atmosConfig.Templates.Settings.Enabled {
@@ -1281,6 +1243,12 @@ func processStacks(
 			return configAndStacksInfo, err
 		}
 		if err := finishValues(); err != nil {
+			return configAndStacksInfo, err
+		}
+	}
+
+	if processTemplates && !processYamlFunctions {
+		if err := applyResolvedInputTypes(&configAndStacksInfo, nil); err != nil {
 			return configAndStacksInfo, err
 		}
 	}
@@ -1349,9 +1317,14 @@ func processStacks(
 	case cfg.TerraformComponentType:
 		componentPath := constructTerraformComponentWorkingDir(atmosConfig, &configAndStacksInfo)
 		componentInfo[cfg.ComponentPathSectionName] = componentPath
-		terraformConfiguration, diags := tfconfig.LoadModule(componentPath)
+		// OpenTofu 1.9+ provider iteration (`provider = aws.by_account[each.key]`) is a terraform-config-inspect
+		// static-parser limitation, so inspect.LoadModule returns those diagnostics separately from diags.
+		// The module is still complete apart from those provider references, so keep it: consumers such as
+		// terraformSensitiveVarKeys need its variable declarations.
+		terraformConfiguration, diags, providerIteration := inspect.LoadModule(componentPath)
 		if !diags.HasErrors() {
 			componentInfo[terraformConfigKey] = terraformConfiguration
+			terraformcomponent.RecordProviderIterationSkip(componentInfo, providerIteration)
 		} else {
 			diagErr := diags.Err()
 
@@ -1418,6 +1391,8 @@ func processStacks(
 					log.Debug("Skipping terraform-config-inspect validation for known module-source-interpolation diagnostic", "diagnostic", errMsg)
 					componentInfo[terraformConfigKey] = nil
 					componentInfo["validation_skipped_module_source_interpolation"] = true
+					terraformcomponent.RecordSensitiveVariableNames(componentInfo, terraformConfiguration)
+					terraformcomponent.RecordProviderIterationSkip(componentInfo, providerIteration)
 				} else {
 					componentInfo[terraformConfigKey] = nil
 				}
@@ -1473,31 +1448,6 @@ func processStacks(
 	configAndStacksInfo.ComponentSection["atmos_cli_config"] = atmosCliConfig
 
 	return configAndStacksInfo, nil
-}
-
-// computeSpaceliftAndAtlantisNames sets `spacelift_stack`/`atlantis_project` on
-// ComponentSection before template processing runs, so template expressions like
-// `{{ .spacelift_stack }}` can resolve them. Both builders only depend on
-// ComponentSettingsSection/ComponentVarsSection/ComponentFromArg/Stack, all already
-// populated by the time this is called.
-func computeSpaceliftAndAtlantisNames(atmosConfig *schema.AtmosConfiguration, configAndStacksInfo *schema.ConfigAndStacksInfo) error {
-	spaceliftStackName, err := BuildSpaceliftStackNameFromComponentConfig(atmosConfig, *configAndStacksInfo)
-	if err != nil {
-		return err
-	}
-	if spaceliftStackName != "" {
-		configAndStacksInfo.ComponentSection["spacelift_stack"] = spaceliftStackName
-	}
-
-	atlantisProjectName, err := BuildAtlantisProjectNameFromComponentConfig(atmosConfig, *configAndStacksInfo)
-	if err != nil {
-		return err
-	}
-	if atlantisProjectName != "" {
-		configAndStacksInfo.ComponentSection["atlantis_project"] = atlantisProjectName
-	}
-
-	return nil
 }
 
 // excludeSourcesFromEvaluation removes the generated `sources` provenance section from

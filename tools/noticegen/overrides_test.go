@@ -29,11 +29,13 @@ func TestApplyOverridesRewritesMatchingEntries(t *testing.T) {
 		{Module: "dario.cat/mergo", URL: "https://go-licenses-unresolved.example", License: "BSD-3-Clause"},
 		{Module: "github.com/aws/aws-sdk-go-v2/internal/endpoints/v2", URL: "unknown", License: "Apache-2.0"},
 		{Module: "github.com/not/overridden", URL: "https://original.example/LICENSE", License: "MIT"},
+		{Module: "mvdan.cc/sh/v3", URL: "Unknown", License: "BSD-3-Clause"},
 	}
 
 	versions := map[string]string{
 		"dario.cat/mergo": "v1.0.2",
 		"github.com/aws/aws-sdk-go-v2/internal/endpoints/v2": "v1.3.4",
+		"mvdan.cc/sh/v3": "v3.14.0",
 	}
 
 	applyOverrides(entries, func(module string) (string, error) {
@@ -47,6 +49,7 @@ func TestApplyOverridesRewritesMatchingEntries(t *testing.T) {
 	assert.Equal(t, "https://github.com/imdario/mergo/blob/v1.0.2/LICENSE", entries[0].URL)
 	assert.Equal(t, "https://github.com/aws/aws-sdk-go-v2/blob/internal/endpoints/v1.3.4/internal/endpoints/v2/LICENSE.txt", entries[1].URL)
 	assert.Equal(t, "https://original.example/LICENSE", entries[2].URL, "non-overridden entries must be left untouched")
+	assert.Equal(t, "https://github.com/mvdan/sh/blob/v3.14.0/LICENSE", entries[3].URL)
 }
 
 func TestApplyOverridesUsesPseudoVersionCommitHash(t *testing.T) {
@@ -100,4 +103,19 @@ func TestApplyOverridesResolvesPackageLicenseFromParentModule(t *testing.T) {
 			assert.Equal(t, "https://github.com/kubernetes-sigs/controller-runtime/blob/v0.24.1/LICENSE", entries[0].URL)
 		})
 	}
+}
+
+// A version whose upstream tag was deleted resolves to the commit the module
+// proxy recorded, so its license URL still works; any other version of the
+// same module falls back to the tag.
+func TestApplyOverridesUsesPinnedCommitForDeletedTag(t *testing.T) {
+	entries := []LicenseEntry{
+		{Module: "github.com/hashicorp/consul/api/v2", URL: "unknown", License: "MPL-2.0"},
+	}
+	applyOverrides(entries, func(string) (string, error) { return "v2.0.0", nil })
+	assert.Equal(t, "https://github.com/hashicorp/consul/blob/782793ebb720f9798e49b125351fba1cd89406b4/api/LICENSE", entries[0].URL)
+
+	entries[0].URL = "unknown"
+	applyOverrides(entries, func(string) (string, error) { return "v2.1.0", nil })
+	assert.Equal(t, "https://github.com/hashicorp/consul/blob/api/v2.1.0/api/LICENSE", entries[0].URL)
 }

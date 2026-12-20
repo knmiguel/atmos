@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	smtypes "github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"github.com/cloudposse/atmos/pkg/auth/cloud/aws/autherrors"
 	"github.com/cloudposse/atmos/pkg/perf"
@@ -29,6 +30,14 @@ type SecretsManagerStore struct {
 	endpoint       string
 	secret         bool
 
+	// awsConfig is the base AWS configuration the client was built from; role
+	// assumption (read_role_arn / write_role_arn) derives credentials from it.
+	awsConfig    *aws.Config
+	readRoleArn  *string
+	writeRoleArn *string
+	newSTSClient func(cfg aws.Config) STSClient
+	newClient    func(cfg aws.Config) SecretsManagerClient
+
 	// Identity-based authentication fields.
 	identityName string
 	authResolver store.AuthContextResolver
@@ -43,6 +52,8 @@ type SecretsManagerStoreOptions struct {
 	StackDelimiter *string `mapstructure:"stack_delimiter"`
 	Endpoint       *string `mapstructure:"endpoint"`
 	EndpointURL    *string `mapstructure:"endpoint_url"`
+	ReadRoleArn    *string `mapstructure:"read_role_arn"`
+	WriteRoleArn   *string `mapstructure:"write_role_arn"`
 }
 
 // SecretsManagerClient is the subset of the AWS Secrets Manager API used by the store.
@@ -90,6 +101,14 @@ func NewSecretsManagerStore(options SecretsManagerStoreOptions, identityName str
 		region:       options.Region,
 		endpoint:     firstNonEmptyStringPtr(options.Endpoint, options.EndpointURL),
 		identityName: identityName,
+		readRoleArn:  nonEmptyStringPtr(options.ReadRoleArn),
+		writeRoleArn: nonEmptyStringPtr(options.WriteRoleArn),
+		newSTSClient: func(cfg aws.Config) STSClient {
+			return sts.NewFromConfig(cfg)
+		},
+		newClient: func(cfg aws.Config) SecretsManagerClient {
+			return secretsmanager.NewFromConfig(cfg)
+		},
 	}
 
 	if options.Prefix != nil {
@@ -106,10 +125,12 @@ func NewSecretsManagerStore(options SecretsManagerStoreOptions, identityName str
 }
 
 // SetAuthContext implements IdentityAwareStore.
+// The client is dropped when the identity or, for an identity-bound store, the resolver changes (store.Rebind).
 func (s *SecretsManagerStore) SetAuthContext(resolver store.AuthContextResolver, identityName string) {
+	identity, reset := store.Rebind(s.identityName, s.authResolver, identityName, resolver)
 	s.authResolver = resolver
-	if identityName != "" && s.identityName != identityName {
-		s.identityName = identityName
+	s.identityName = identity
+	if reset {
 		s.client = nil
 		s.initOnce = sync.Once{}
 		s.initErr = nil
@@ -132,6 +153,11 @@ func (s *SecretsManagerStore) IdentityName() string {
 	return s.identityName
 }
 
+// AuthResolver returns the resolver the store obtains credentials from, if bound.
+func (s *SecretsManagerStore) AuthResolver() store.AuthContextResolver {
+	return s.authResolver
+}
+
 func (s *SecretsManagerStore) initDefaultClient() error {
 	ctx := context.TODO()
 	cfgOpts := []func(*config.LoadOptions) error{config.WithRegion(s.region)}
@@ -142,6 +168,7 @@ func (s *SecretsManagerStore) initDefaultClient() error {
 	if err != nil {
 		return fmt.Errorf(errWrapFormat, store.ErrLoadAWSConfig, err)
 	}
+	s.awsConfig = &awsConfig
 	s.client = secretsmanager.NewFromConfig(awsConfig)
 	return nil
 }
@@ -186,6 +213,7 @@ func (s *SecretsManagerStore) initIdentityClient() error {
 	if err != nil {
 		return fmt.Errorf(errWrapFormat, store.ErrLoadAWSConfig, err)
 	}
+	s.awsConfig = &awsConfig
 	s.client = secretsmanager.NewFromConfig(awsConfig)
 	return nil
 }
@@ -268,7 +296,11 @@ func (s *SecretsManagerStore) SetSecret(secret bool) {
 
 // putOrCreate updates an existing secret value, creating the secret if it does not yet exist.
 func (s *SecretsManagerStore) putOrCreate(ctx context.Context, secretID, strValue string) error {
-	_, err := s.client.PutSecretValue(ctx, &secretsmanager.PutSecretValueInput{
+	client, err := s.writeClient(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = client.PutSecretValue(ctx, &secretsmanager.PutSecretValueInput{
 		SecretId:     aws.String(secretID),
 		SecretString: aws.String(strValue),
 	})
@@ -281,7 +313,7 @@ func (s *SecretsManagerStore) putOrCreate(ctx context.Context, secretID, strValu
 		return fmt.Errorf(errWrapFormatWithID, store.ErrSetSecret, secretID, err)
 	}
 
-	if _, err = s.client.CreateSecret(ctx, &secretsmanager.CreateSecretInput{
+	if _, err = client.CreateSecret(ctx, &secretsmanager.CreateSecretInput{
 		Name:         aws.String(secretID),
 		SecretString: aws.String(strValue),
 	}); err != nil {
@@ -357,7 +389,11 @@ func (s *SecretsManagerStore) getByID(secretID string) (any, error) {
 
 func (s *SecretsManagerStore) getRawByID(secretID string) (string, error) {
 	ctx := context.TODO()
-	output, err := s.client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
+	client, err := s.readClient(ctx)
+	if err != nil {
+		return "", err
+	}
+	output, err := client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
 		SecretId: aws.String(secretID),
 	})
 	if err != nil {
@@ -388,7 +424,11 @@ func (s *SecretsManagerStore) Delete(stack string, component string, key string)
 	}
 
 	ctx := context.TODO()
-	_, err = s.client.DeleteSecret(ctx, &secretsmanager.DeleteSecretInput{
+	client, err := s.writeClient(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = client.DeleteSecret(ctx, &secretsmanager.DeleteSecretInput{
 		SecretId:                   aws.String(secretID),
 		ForceDeleteWithoutRecovery: aws.Bool(true),
 	})
@@ -420,6 +460,10 @@ func (s *SecretsManagerStore) Keys(stack string, component string) ([]string, er
 	}
 
 	ctx := context.TODO()
+	client, err := s.readClient(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var names []string
 	var nextToken *string
 	for {
@@ -427,7 +471,7 @@ func (s *SecretsManagerStore) Keys(stack string, component string) ([]string, er
 		if prefix != "" {
 			input.Filters = []smtypes.Filter{{Key: smtypes.FilterNameStringTypeName, Values: []string{prefix}}}
 		}
-		output, err := s.client.ListSecrets(ctx, input)
+		output, err := client.ListSecrets(ctx, input)
 		if err != nil {
 			return nil, fmt.Errorf(errWrapFormatWithID, store.ErrListSecrets, prefix, err)
 		}
@@ -473,7 +517,11 @@ func (s *SecretsManagerStore) Has(stack string, component string, key string) (b
 	}
 
 	ctx := context.TODO()
-	if _, err := s.client.DescribeSecret(ctx, &secretsmanager.DescribeSecretInput{
+	client, err := s.readClient(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, err := client.DescribeSecret(ctx, &secretsmanager.DescribeSecretInput{
 		SecretId: aws.String(secretID),
 	}); err != nil {
 		var notFound *smtypes.ResourceNotFoundException

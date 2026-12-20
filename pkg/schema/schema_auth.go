@@ -4,7 +4,9 @@ package schema
 type AuthConfig struct {
 	// Realm provides credential isolation between different repositories or customer environments.
 	// Different repositories with the same identity names will have isolated credentials.
-	// If not set, defaults to a SHA256 hash of the CLI config path (first 8 characters).
+	// If not set, pkg/config fills it with a realm derived from the CLI config path: the first 8 bytes
+	// of its SHA-256 as 16 lowercase hex characters ("default" when there is no config path), and
+	// records that in RealmSource.
 	// Can also be set via ATMOS_AUTH_REALM environment variable (highest precedence).
 	Realm        string                 `yaml:"realm,omitempty" json:"realm,omitempty" mapstructure:"realm"`
 	Logs         Logs                   `yaml:"logs,omitempty" json:"logs,omitempty" mapstructure:"logs"`
@@ -19,6 +21,10 @@ type AuthConfig struct {
 	// RealmSource indicates how the realm was resolved (env/config/config-path/default).
 	// This is set during config loading and is not user-configurable.
 	RealmSource string `yaml:"-" json:"-" mapstructure:"-"`
+	// Edition is the project's edition pin (the top-level `edition` setting), copied here during
+	// config loading so the auth manager can select edition-gated behavior. It is not
+	// user-configurable under `auth`. Empty means unpinned.
+	Edition string `yaml:"-" json:"-" mapstructure:"-"`
 }
 
 // KeyringConfig defines keyring backend configuration for credential storage.
@@ -34,7 +40,7 @@ type Provider struct {
 	URL      string `yaml:"url,omitempty" json:"url,omitempty" mapstructure:"url"`
 	Region   string `yaml:"region,omitempty" json:"region,omitempty" mapstructure:"region"`
 	Username string `yaml:"username,omitempty" json:"username,omitempty" mapstructure:"username"`
-	//nolint:gosec // Provider configuration intentionally accepts a user-supplied password.
+	// Password for the provider, supplied by the user.
 	Password                string                 `yaml:"password,omitempty" json:"password,omitempty" mapstructure:"password"`
 	Driver                  string                 `yaml:"driver,omitempty" json:"driver,omitempty" mapstructure:"driver"`
 	ProviderType            string                 `yaml:"provider_type,omitempty" json:"provider_type,omitempty" mapstructure:"provider_type" jsonschema_extras:"deprecated=true,x-atmos-replacement=driver"` // Deprecated: use driver.
@@ -192,7 +198,9 @@ type Registry struct {
 	Region string `yaml:"region,omitempty" json:"region,omitempty" mapstructure:"region"`
 
 	// Name is the Azure Container Registry name (required for azure/acr).
-	// The login server is Name + ".azurecr.io".
+	// The login server is Name + ".azurecr.io" in the public cloud, ".azurecr.us" in
+	// US Government and ".azurecr.cn" in China, following the cloud_environment of
+	// the identity's provider.
 	Name string `yaml:"name,omitempty" json:"name,omitempty" mapstructure:"name"`
 
 	// TenantID optionally overrides the Azure AD tenant used for the ACR

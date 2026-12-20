@@ -53,12 +53,20 @@ type ExecContext struct {
 	// sets ATMOS_HOOK_STATUS and injects `.status` into the template context).
 	Outcome Outcome
 
+	// OperationEnv holds extra ATMOS_* variables describing a repo-level operation
+	// (for example ATMOS_DOCS_OUTPUT_PATH for docs generate). Engines export them
+	// alongside the standard component variables. Nil for component lifecycles.
+	OperationEnv map[string]string
+
 	// ToolchainPATH is the PATH fragment containing directories for any
 	// dependencies.tools that were auto-installed for this component's
 	// hooks. Populated by Hooks.preflight; consumed by CommandEngine
 	// so the installed pinned versions take precedence over the operator's
 	// PATH. Empty when the component declares no hook dependencies.
 	ToolchainPATH string
+	// DryRun is true when the component operation this hook fires around is a dry run. Step
+	// engines then run each step in its own dry-run mode (or skip a step type that has none).
+	DryRun bool
 	// HookDepth is the nesting level this hook's commands and steps run at; engines export it as
 	// ATMOS_HOOK_DEPTH. Zero (a directly constructed context) leaves the variable unset.
 	HookDepth int
@@ -199,7 +207,8 @@ type Kind struct {
 	// sarif.DefaultOutputFile, same as file-output tools (trivy/checkov).
 	CaptureStdout bool
 
-	// OnFailure is the default failure mode if the hook doesn't override.
+	// OnFailure is the default failure mode if the hook doesn't override. The step kinds' default
+	// is "warn" for after.* events; before.* events fail closed (see defaultOnFailure).
 	OnFailure string
 
 	// Engine runs hooks of this kind.
@@ -228,6 +237,8 @@ func (k *Kind) ResolveDefaults(hook *Hook) *Hook {
 			resolved.Env[kk] = vv
 		}
 	}
+	// The kind-level default only; the event- and edition-dependent default is applied by
+	// ResolveDefaultsFor (see defaultOnFailure).
 	if resolved.OnFailure == "" {
 		resolved.OnFailure = k.OnFailure
 	}

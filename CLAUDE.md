@@ -320,8 +320,7 @@ Follow template (what/why/references).
 - Non-draft PRs targeting `main`, labeled `minor`/`major`, MUST include a blog post:
   `website/blog/YYYY-MM-DD-feature-name.mdx` (CI accepts `.md` too, but `.mdx` is this repo's convention)
 - See the `changelog` skill (`.claude/skills/changelog/SKILL.md`) for the MDX template, frontmatter,
-  `tags.yml`/`authors.yml` rules, and style requirements (problem-first framing, no backtick-opening prose,
-  optional cast embeds, no Go-internals leakage)
+  `tags.yml`/`authors.yml` rules, and guidance on motivation, reader benefits, first-use links and flexible headings
 
 **Roadmap Updates (CI Enforced):**
 - PRs labeled `minor`/`major` MUST also update `website/src/data/roadmap.js`
@@ -332,6 +331,7 @@ Use `no-release` label for docs-only changes.
 ### PR Tools
 Check status: `gh pr checks {pr} --repo cloudposse/atmos`
 Reply to threads: Use `gh api graphql` with `addPullRequestReviewThreadReply`
+Unexplained git/GitHub failures: check https://www.githubstatus.com/ (per-service status and open incidents, not just the headline) before retrying or changing anything.
 
 ### Documentation Requirements (MANDATORY)
 - All new commands/flags/parameters MUST have Docusaurus documentation

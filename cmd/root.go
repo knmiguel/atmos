@@ -29,6 +29,7 @@ import (
 	aisetup "github.com/cloudposse/atmos/cmd/ai/setup"
 	_ "github.com/cloudposse/atmos/cmd/ai/skill"
 	_ "github.com/cloudposse/atmos/cmd/ansible"
+	artifactscmd "github.com/cloudposse/atmos/cmd/artifacts"
 	_ "github.com/cloudposse/atmos/cmd/auth"
 	_ "github.com/cloudposse/atmos/cmd/aws"
 	_ "github.com/cloudposse/atmos/cmd/azure"
@@ -39,6 +40,7 @@ import (
 	configcmd "github.com/cloudposse/atmos/cmd/config"
 	_ "github.com/cloudposse/atmos/cmd/container"
 	"github.com/cloudposse/atmos/cmd/devcontainer"
+	_ "github.com/cloudposse/atmos/cmd/docs"
 	doctorcmd "github.com/cloudposse/atmos/cmd/doctor"
 	_ "github.com/cloudposse/atmos/cmd/emulator"
 	_ "github.com/cloudposse/atmos/cmd/env"
@@ -59,7 +61,7 @@ import (
 	_ "github.com/cloudposse/atmos/cmd/secret"
 	stackcmd "github.com/cloudposse/atmos/cmd/stack"
 	_ "github.com/cloudposse/atmos/cmd/store"
-	_ "github.com/cloudposse/atmos/cmd/terraform"
+	terraformcmd "github.com/cloudposse/atmos/cmd/terraform"
 	"github.com/cloudposse/atmos/cmd/terraform/backend"
 	terraformcache "github.com/cloudposse/atmos/cmd/terraform/cache"
 	"github.com/cloudposse/atmos/cmd/terraform/workdir"
@@ -110,11 +112,13 @@ import (
 	"github.com/cloudposse/atmos/pkg/proexec"
 	atmosprofile "github.com/cloudposse/atmos/pkg/profile"
 	"github.com/cloudposse/atmos/pkg/profiler"
+	"github.com/cloudposse/atmos/pkg/provisioner/source"
 	"github.com/cloudposse/atmos/pkg/schema"
 	"github.com/cloudposse/atmos/pkg/startup"
 	"github.com/cloudposse/atmos/pkg/telemetry"
 	"github.com/cloudposse/atmos/pkg/terminal"
 	terminalenv "github.com/cloudposse/atmos/pkg/terminal/env"
+	tfoutput "github.com/cloudposse/atmos/pkg/terraform/output"
 	"github.com/cloudposse/atmos/pkg/toolchain"
 	"github.com/cloudposse/atmos/pkg/ui"
 	"github.com/cloudposse/atmos/pkg/ui/heatmap"
@@ -203,9 +207,11 @@ func processEarlyChdirFlag() error {
 	chdir := parseChdirFromArgs()
 
 	// If flag is not set, check environment variable.
+	fromEnv := false
 	if chdir == "" {
 		//nolint:forbidigo // Must use os.Getenv: chdir is processed before Viper configuration loads.
 		chdir = os.Getenv("ATMOS_CHDIR")
+		fromEnv = true
 	}
 
 	if chdir == "" {
@@ -225,17 +231,14 @@ func processEarlyChdirFlag() error {
 		return fmt.Errorf("%w: invalid chdir path: %s", errUtils.ErrPathResolution, chdir)
 	}
 
-	// Verify the directory exists before attempting to change to it.
-	stat, err := os.Stat(absPath)
+	// Verify the directory exists before changing to it (see checkChdirTarget for the kube exec fallback).
+	skip, err := checkChdirTarget(absPath, fromEnv)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("%w: directory does not exist: %s", errUtils.ErrWorkdirNotExist, absPath)
-		}
-		return fmt.Errorf("%w: failed to access directory: %s", errUtils.ErrStatFile, absPath)
+		return err
 	}
-
-	if !stat.IsDir() {
-		return fmt.Errorf("%w: not a directory: %s", errUtils.ErrWorkdirNotExist, absPath)
+	if skip {
+		chdirProcessed = true
+		return nil
 	}
 
 	// Change to the specified directory (updates PWD so subprocesses and
@@ -280,9 +283,11 @@ func processChdirFlag(cmd *cobra.Command) error {
 	}
 	// If flag is not set, check environment variable.
 	// Note: chdir is not supported in atmos.yaml since it must be processed before atmos.yaml is loaded.
+	fromEnv := false
 	if chdir == "" {
 		//nolint:forbidigo // Must use os.Getenv: chdir is processed before Viper configuration loads.
 		chdir = os.Getenv("ATMOS_CHDIR")
+		fromEnv = true
 	}
 
 	if chdir == "" {
@@ -302,17 +307,14 @@ func processChdirFlag(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: invalid chdir path: %s", errUtils.ErrPathResolution, chdir)
 	}
 
-	// Verify the directory exists before attempting to change to it.
-	stat, err := os.Stat(absPath)
+	// Verify the directory exists before changing to it (see checkChdirTarget for the kube exec fallback).
+	skip, err := checkChdirTarget(absPath, fromEnv)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("%w: directory does not exist: %s", errUtils.ErrWorkdirNotExist, absPath)
-		}
-		return fmt.Errorf("%w: failed to access directory: %s", errUtils.ErrStatFile, absPath)
+		return err
 	}
-
-	if !stat.IsDir() {
-		return fmt.Errorf("%w: not a directory: %s", errUtils.ErrWorkdirNotExist, absPath)
+	if skip {
+		chdirProcessed = true
+		return nil
 	}
 
 	// Change to the specified directory (updates PWD so subprocesses and
@@ -439,7 +441,7 @@ var RootCmd = &cobra.Command{
 				log.Debug("CLI configuration error (continuing for help)", "error", err)
 			} else if applyCIGitCloneBootstrap(cmd, args, &tmpConfig) {
 				log.Debug("CLI configuration error (continuing for CI git clone bootstrap)", "error", err)
-			} else if isBuiltinConfigValidationCommand(cmd, args) {
+			} else if isBuiltinConfigValidationCommand(cmd, args) && configValidationToleratesInitError(err) {
 				// The built-in config validation commands must run when config decoding
 				// fails; reporting that invalid configuration is their purpose.
 				log.Debug("CLI configuration error (continuing for config validation)", "error", err)
@@ -571,36 +573,9 @@ var RootCmd = &cobra.Command{
 		// For example, "atmos devcontainer list" should trigger the devcontainer warning.
 		experimentalCmd := findExperimentalParent(cmd)
 		if experimentalCmd != "" {
-			experimentalMode := tmpConfig.Settings.Experimental
-			if experimentalMode == "" {
-				experimentalMode = "warn-daily" // Default.
-			}
-
-			switch experimentalMode {
-			case "silence":
-				// Do nothing - completely silent.
-			case "disable":
-				// Command is registered but disabled at runtime.
-				errUtils.CheckErrorPrintAndExit(
-					errUtils.Build(errUtils.ErrExperimentalDisabled).
-						WithContext("command", experimentalCmd).
-						WithHint("Enable with settings.experimental: warn").
-						Err(),
-					"", "",
-				)
-			case "warn", "warn-daily":
-				if shouldShowExperimentalWarning(experimentalWarningKey(cmd, experimentalCmd), experimentalMode) {
-					showExperimentalCommandNotice(cmd, experimentalCmd)
-				}
-			case "error":
-				showExperimentalCommandNotice(cmd, experimentalCmd)
-				errUtils.CheckErrorPrintAndExit(
-					errUtils.Build(errUtils.ErrExperimentalRequiresIn).
-						WithContext("command", experimentalCmd).
-						WithHint("Enable with settings.experimental: warn").
-						Err(),
-					"", "",
-				)
+			key := experimentalWarningKey(cmd, experimentalCmd)
+			if err := experimentalCommandError(cmd, experimentalCmd, key, tmpConfig.Settings.Experimental); err != nil {
+				errUtils.CheckErrorPrintAndExit(err, "", "")
 			}
 		}
 
@@ -611,6 +586,10 @@ var RootCmd = &cobra.Command{
 		// Honor settings.terminal.max_width everywhere widths are computed
 		// (tables, help output). Zero leaves the detected width unclamped.
 		templates.SetTerminalWidthLimit(tmpConfig.Settings.Terminal.MaxWidth)
+
+		// Honor settings.terminal.links wherever a long URL (such as an AWS SSO
+		// sign-in link) is handed to the user outside a dialog box.
+		ui.SetLinkMode(resolveLinksSetting(cmd, tmpConfig.Settings.Terminal.Links))
 
 		// Configure lipgloss color profile based on terminal capabilities.
 		// Forced color is intentionally honored even when stdout is non-TTY,
@@ -1517,7 +1496,7 @@ func handleConfigInitErrorWithArgs(initErr error, atmosConfig *schema.AtmosConfi
 		log.Debug("Warning: CLI configuration error (continuing for version command)", "error", initErr)
 		return nil
 	}
-	if isBuiltinConfigValidationArgs(args) {
+	if isBuiltinConfigValidationArgs(args) && configValidationToleratesInitError(initErr) {
 		// The built-in config validation commands must run when config decoding
 		// fails; reporting that invalid configuration is their purpose.
 		log.Debug("Warning: CLI configuration error (continuing for config validation)", "error", initErr)
@@ -1673,6 +1652,15 @@ func matchesLeadingTokens(args []string, tokens ...string) bool {
 	return true
 }
 
+// configValidationToleratesInitError reports whether the built-in config validation commands
+// may run despite a configuration load error. They exist to report invalid configuration, so a
+// decode failure is tolerated and validated against the schema. A required import
+// (skip_if_missing: false) that cannot load is not: the schema validator never sees the missing
+// file, so tolerating it would report a configuration every other command rejects as valid.
+func configValidationToleratesInitError(err error) bool {
+	return !errors.Is(err, errUtils.ErrRequiredImportFailed)
+}
+
 func isBuiltinConfigValidationCommand(cmd *cobra.Command, args []string) bool {
 	switch cmd.CommandPath() {
 	case "atmos config validate", "atmos validate config":
@@ -1690,8 +1678,16 @@ func configForStartupLogger(atmosConfig *schema.AtmosConfiguration, initErr erro
 	if initErr == nil {
 		return atmosConfig
 	}
+	// Configuration failed to load (for example a missing ATMOS_PROFILE), so atmosConfig.Logs is
+	// unreliable. Still honor an explicitly requested log level from ATMOS_LOGS_LEVEL/ATMOS_VERBOSE
+	// instead of hardcoding Warning; otherwise a Debug/Trace level the user explicitly asked for is
+	// dropped and best-effort diagnostics (such as telemetry's "Could not load config") are silently
+	// filtered out. Only the environment variables are honored here: Cobra has not parsed flags yet,
+	// and the raw argv cannot be parsed safely without the full flag registry (a token can be the
+	// operand of another value-taking flag), so flag-level requests are left to the full command path.
+	// LogsConfigFromCommand(nil) reads ATMOS_LOGS_*/ATMOS_VERBOSE and defaults to Warning.
 	return &schema.AtmosConfiguration{
-		Logs: schema.Logs{File: "/dev/stderr", Level: "Warning"},
+		Logs: startup.LogsConfigFromCommand(nil),
 	}
 }
 
@@ -1741,6 +1737,10 @@ func Execute() error {
 	atmosGit.ResetRootTagCache()
 	defer atmosGit.ResetRootTagCache()
 	defer initcmd.SetAtmosConfig(nil)
+	tfoutput.ResetWorkdirProvisionCache()
+	defer tfoutput.ResetWorkdirProvisionCache()
+	restoreSourceInvocation := source.BeginInvocation()
+	defer restoreSourceInvocation()
 	executionID, restoreInvocation := proexec.BeginInvocation()
 	defer restoreInvocation()
 	defer perf.Track(&atmosConfig, "cmd.Execute")()
@@ -1776,6 +1776,8 @@ func Execute() error {
 	// Dispatch before configuration, project init, authentication, or tool installation.
 	// Flag arity comes from the registered root flags, so any root flag may precede the command.
 	if index, ok := doctorcmd.InvocationIndex(os.Args[1:], RootCmd.PersistentFlags()); ok {
+		// Rewrite `--help=<topic>` before Cobra parses the boolean help flag, as for every other command.
+		preprocessHelpTopicArgs()
 		// Other commands get this folding in preprocessArgs, which runs after configuration
 		// loading; without it Cobra reads the value of "--no-color false doctor" as a command.
 		if args := preprocessDoctorArgs(os.Args[1:], index); !slicesEqual(args, os.Args[1:]) {
@@ -1786,6 +1788,8 @@ func Execute() error {
 	}
 	// Policy authoring commands deliberately do not load or execute project configuration.
 	if policycmd.IsInspection(RootCmd, os.Args[1:]) {
+		// Rewrite `--help=<topic>` before Cobra parses the boolean help flag, as for every other command.
+		preprocessHelpTopicArgs()
 		RootCmd.SilenceErrors = true
 		RootCmd.SilenceUsage = true
 		_, err := RootCmd.ExecuteC()
@@ -1824,6 +1828,7 @@ func Execute() error {
 	configcmd.SetAtmosConfig(&atmosConfig)
 	stackcmd.SetAtmosConfig(&atmosConfig)
 	gitcmd.SetAtmosConfig(&atmosConfig)
+	artifactscmd.SetAtmosConfig(&atmosConfig)
 	devcontainer.SetAtmosConfig(&atmosConfig)
 	themeCmd.SetAtmosConfig(&atmosConfig)
 	backend.SetAtmosConfig(&atmosConfig)
@@ -1895,6 +1900,11 @@ func Execute() error {
 
 		err = processCommandAliases(atmosConfig, atmosConfig.CommandAliases, RootCmd, true)
 		if err != nil {
+			return err
+		}
+
+		// Provider options come from static package metadata and must exist before Cobra parses flags.
+		if err = terraformcmd.RegisterProviderFlags(&atmosConfig, os.Args[1:]); err != nil {
 			return err
 		}
 	}
@@ -2145,12 +2155,7 @@ func preprocessDoctorArgs(args []string, doctorIndex int) []string {
 
 // isRootCommandToken reports whether token names a command registered on the root command, or one of its aliases.
 func isRootCommandToken(token string) bool {
-	for _, c := range RootCmd.Commands() {
-		if c.Name() == token || slices.Contains(c.Aliases, token) {
-			return true
-		}
-	}
-	return false
+	return findRootCommand(token) != nil
 }
 
 // preprocessNoOptDefValFlags rewrites space-separated NoOptDefVal flags to equals syntax.
@@ -2161,29 +2166,40 @@ func isRootCommandToken(token string) bool {
 // This function rewrites: --identity value → --identity=value
 // So that Cobra properly assigns "value" to the identity flag.
 func preprocessNoOptDefValFlags(args []string) []string {
-	registry := flags.GlobalFlagsRegistry()
-	if registry == nil {
-		return args
-	}
+	return flags.GlobalFlagsRegistry().ValuePreprocessor(isRootCommandToken,
+		preprocess.WithCommandValueMatcher(rootCommandNameIsFlagValue)).Run(args)
+}
 
-	// Convert flags.Flag to preprocess.FlagInfo for the preprocessor.
-	// The flags.Flag interface satisfies preprocess.FlagInfo.
-	allFlags := registry.All()
-	flagInfos := make([]preprocess.FlagInfo, len(allFlags))
-	for i, f := range allFlags {
-		flagInfos[i] = f
+// rootCommandNameIsFlagValue reports whether candidate, a root command name that follows a
+// leading optional-value flag, is that flag's value rather than the command. That is the case
+// when next names another root command that candidate cannot take: candidate is a command group
+// that does not run on its own and has no subcommand named next. For example, in
+// "--profile ci terraform plan" the profile is named "ci", because "atmos ci terraform" is not a
+// command. Commands that run with arguments (such as help) keep the command reading.
+func rootCommandNameIsFlagValue(candidate, next string) bool {
+	if !isRootCommandToken(next) {
+		return false
 	}
+	group := findRootCommand(candidate)
+	if group == nil || group.Runnable() || !group.HasSubCommands() {
+		return false
+	}
+	for _, sub := range group.Commands() {
+		if sub.Name() == next || slices.Contains(sub.Aliases, next) {
+			return false
+		}
+	}
+	return true
+}
 
-	// Use the preprocess pipeline for native flag preprocessing.
-	// A registered command name or alias directly after an optional-value flag stays the command:
-	// "--pager terraform plan" must not become "--pager=terraform plan".
-	pipeline := preprocess.NewPipeline(
-		preprocess.NewNoOptDefValPreprocessor(flagInfos, preprocess.WithCommandMatcher(isRootCommandToken)),
-		// Fold "--bool-flag true|false" into "--bool-flag=true|false" so the literal
-		// is not left behind as a stray positional argument.
-		preprocess.NewBoolValuePreprocessor(flagInfos),
-	)
-	return pipeline.Run(args)
+// findRootCommand returns the root command named token (or with token as an alias), or nil.
+func findRootCommand(token string) *cobra.Command {
+	for _, c := range RootCmd.Commands() {
+		if c.Name() == token || slices.Contains(c.Aliases, token) {
+			return c
+		}
+	}
+	return nil
 }
 
 // preprocessCommandBoolFlags rewrites "--flag true|false" to "--flag=true|false" for the
@@ -2204,7 +2220,7 @@ func preprocessCommandBoolFlags(args []string) []string {
 
 	boolFlags := make(map[string]bool)
 	collect := func(f *pflag.Flag) {
-		if f.Value.Type() != "bool" && f != RootCmd.PersistentFlags().Lookup("docs") {
+		if !flags.AcceptsBoolLiteral(f, RootCmd) {
 			return
 		}
 		boolFlags[f.Name] = true

@@ -3,13 +3,18 @@ package cmd
 import (
 	"bytes"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
 
+	terraformcmd "github.com/cloudposse/atmos/cmd/terraform"
 	"github.com/cloudposse/atmos/pkg/ansi"
+	"github.com/cloudposse/atmos/pkg/component/provideroptions"
 	"github.com/cloudposse/atmos/pkg/flags/compat"
 	"github.com/cloudposse/atmos/pkg/schema"
 	"github.com/cloudposse/atmos/pkg/ui/markdown"
@@ -1418,6 +1423,128 @@ func TestGetExperimentalBadge(t *testing.T) {
 				}
 			} else if styled != "" || plain != "" {
 				t.Errorf("Expected no badge, got styled=%q plain=%q", styled, plain)
+			}
+		})
+	}
+}
+
+func TestPrintFlagsGroupsProviderFlagsUnderTheirProvider(t *testing.T) {
+	root := &cobra.Command{Use: "terraform"}
+	plan := &cobra.Command{Use: "plan", Run: func(*cobra.Command, []string) {}}
+	plan.Flags().Bool("affected", false, "Plan the affected components")
+	root.AddCommand(plan)
+	options, err := provideroptions.Parse("tool", []any{
+		map[string]any{"name": "level", "type": "string", "description": "Provider log level.", "commands": []any{"plan"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provideroptions.Register(root, []provideroptions.Provider{{Section: "tool", Name: "tool", Mode: provideroptions.ModeNative, Options: options}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	styles := createHelpStyles(lipgloss.NewRenderer(&buf))
+	printFlags(&buf, plan, &schema.AtmosConfiguration{}, &styles)
+	// Runners advertise color, and styling splits words with escape sequences; assert on the text.
+	output := ansi.Strip(buf.String())
+
+	flags, providerFlags, found := strings.Cut(output, "TOOL FLAGS")
+	if !found {
+		t.Fatalf("provider section missing: %q", output)
+	}
+	if !strings.Contains(flags, "--affected") || strings.Contains(flags, "--tool-level") {
+		t.Errorf("Atmos flags and provider flags are not separated: %q", flags)
+	}
+	if !strings.Contains(providerFlags, "--tool-level") || !strings.Contains(providerFlags, "Provider log level.") {
+		t.Errorf("provider section lacks its flag: %q", providerFlags)
+	}
+}
+
+func TestRegisterProviderFlagsWithoutEnabledProvidersChangesNothing(t *testing.T) {
+	flagNames := func() []string {
+		var names []string
+		plan().Flags().VisitAll(func(flag *pflag.Flag) { names = append(names, flag.Name) })
+		return names
+	}
+	before := flagNames()
+	for _, args := range [][]string{{"terraform", "plan"}, {"version"}, nil} {
+		if err := terraformcmd.RegisterProviderFlags(&schema.AtmosConfiguration{}, args); err != nil {
+			t.Errorf("args %v: %v", args, err)
+		}
+	}
+	if !slices.Equal(flagNames(), before) {
+		t.Error("registration without a provider changed the flags")
+	}
+}
+
+// plan finds the terraform plan command in the real command tree.
+func plan() *cobra.Command {
+	command, _, _ := RootCmd.Find([]string{"terraform", "plan"})
+	return command
+}
+
+func TestIsConfigFreeCommand(t *testing.T) {
+	root := &cobra.Command{Use: "atmos"}
+	doctor := &cobra.Command{Use: "doctor"}
+	policy := &cobra.Command{Use: "policy"}
+	policyTest := &cobra.Command{Use: "test"}
+	terraform := &cobra.Command{Use: "terraform"}
+	plan := &cobra.Command{Use: "plan"}
+	root.AddCommand(doctor, policy, terraform)
+	policy.AddCommand(policyTest)
+	terraform.AddCommand(plan)
+
+	assert.True(t, isConfigFreeCommand(doctor))
+	assert.True(t, isConfigFreeCommand(policy))
+	assert.True(t, isConfigFreeCommand(policyTest))
+	assert.False(t, isConfigFreeCommand(terraform))
+	assert.False(t, isConfigFreeCommand(plan))
+	assert.False(t, isConfigFreeCommand(root))
+}
+
+// TestApplyColoredHelpTemplate_ConfigFreeCommandRendersHelp verifies that doctor and policy help
+// render without loading the project configuration, keeping the built-in focused-help default,
+// while other commands still load it.
+func TestApplyColoredHelpTemplate_ConfigFreeCommandRendersHelp(t *testing.T) {
+	tests := []struct {
+		name       string
+		command    string
+		wantLoaded bool
+	}{
+		{name: "doctor skips configuration loading", command: "doctor", wantLoaded: false},
+		{name: "policy skips configuration loading", command: "policy", wantLoaded: false},
+		{name: "other commands load configuration", command: "terraform", wantLoaded: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := atmosConfig
+			atmosConfig = schema.AtmosConfiguration{}
+			t.Cleanup(func() { atmosConfig = original })
+
+			originalLoader := loadHelpCLIConfig
+			t.Cleanup(func() { loadHelpCLIConfig = originalLoader })
+			loaded := false
+			loadHelpCLIConfig = func(schema.ConfigAndStacksInfo, bool) (schema.AtmosConfiguration, error) {
+				loaded = true
+				return schema.AtmosConfiguration{}, nil
+			}
+
+			root := &cobra.Command{Use: "atmos"}
+			sub := &cobra.Command{Use: tt.command, Short: "Inspect configuration.", Run: func(*cobra.Command, []string) {}}
+			root.AddCommand(sub)
+
+			var buf bytes.Buffer
+			sub.SetOut(&buf)
+			applyColoredHelpTemplate(sub)
+			sub.HelpFunc()(sub, nil)
+
+			assert.Equal(t, tt.wantLoaded, loaded)
+			out := ansi.Strip(buf.String())
+			assert.Contains(t, out, "Inspect configuration.")
+			if !tt.wantLoaded {
+				// Without a loaded configuration, the built-in focused-help default still applies.
+				assert.Contains(t, out, "--help=all", "focused help shows the help-topic hint")
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package gemini
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -804,6 +805,49 @@ func TestGeminiMaxTokensVariations(t *testing.T) {
 	}
 }
 
+// Compile-time sentinels: a rename of any schema field used by the timeout tests fails the build.
+var (
+	_ = schema.AtmosConfiguration{AI: schema.AISettings{
+		Enabled:        true,
+		TimeoutSeconds: 1,
+		Providers:      map[string]*schema.AIProviderConfig{"gemini": {ApiKey: "k"}},
+	}}
+)
+
+func TestRequestTimeout(t *testing.T) {
+	assert.Equal(t, base.DefaultRequestTimeout, requestTimeout(nil))
+	assert.Equal(t, base.DefaultRequestTimeout, requestTimeout(&schema.AtmosConfiguration{}))
+	cfg := &schema.AtmosConfiguration{AI: schema.AISettings{TimeoutSeconds: 5}}
+	assert.Equal(t, 5*time.Second, requestTimeout(cfg))
+}
+
+func TestNewClient_PassesConfiguredTimeoutToSDK(t *testing.T) {
+	var got *genai.ClientConfig
+	orig := newGenaiClient
+	newGenaiClient = func(_ context.Context, cc *genai.ClientConfig) (*genai.Client, error) {
+		got = cc
+		return &genai.Client{}, nil
+	}
+	t.Cleanup(func() { newGenaiClient = orig })
+
+	atmosConfig := &schema.AtmosConfiguration{
+		AI: schema.AISettings{
+			Enabled:        true,
+			TimeoutSeconds: 7,
+			Providers: map[string]*schema.AIProviderConfig{
+				"gemini": {ApiKey: "test-key"},
+			},
+		},
+	}
+
+	client, err := NewClient(context.Background(), atmosConfig)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	require.NotNil(t, got)
+	require.NotNil(t, got.HTTPOptions.Timeout)
+	assert.Equal(t, 7*time.Second, *got.HTTPOptions.Timeout)
+}
+
 func TestParseGeminiResponse_CountsThoughtsTokensAsOutput(t *testing.T) {
 	response := &genai.GenerateContentResponse{
 		Candidates: []*genai.Candidate{
@@ -827,4 +871,104 @@ func TestParseGeminiResponse_CountsThoughtsTokensAsOutput(t *testing.T) {
 	assert.Equal(t, int64(10), result.Usage.InputTokens)
 	assert.Equal(t, int64(25), result.Usage.OutputTokens)
 	assert.Equal(t, int64(35), result.Usage.TotalTokens)
+}
+
+func TestConvertToolsToGeminiFormat_ArrayItems(t *testing.T) {
+	result := convertToolsToGeminiFormat([]tools.Tool{
+		&mockTool{
+			name: "array_tool",
+			parameters: []tools.Parameter{
+				{Name: "tags", Type: tools.ParamTypeArray},
+				{Name: "name", Type: tools.ParamTypeString},
+			},
+		},
+	})
+
+	require.Len(t, result, 1)
+	require.Len(t, result[0].FunctionDeclarations, 1)
+	properties := result[0].FunctionDeclarations[0].Parameters.Properties
+
+	require.NotNil(t, properties["tags"].Items)
+	assert.Equal(t, genai.TypeString, properties["tags"].Items.Type)
+	assert.Nil(t, properties["name"].Items)
+}
+
+func TestConvertGeminiItemSchema_Nested(t *testing.T) {
+	schema := convertGeminiItemSchema(map[string]interface{}{
+		"type": "array",
+		"items": map[string]interface{}{
+			"type":       "object",
+			"properties": map[string]interface{}{"mode": map[string]interface{}{"type": "string", "enum": []interface{}{"a"}}},
+			"required":   []interface{}{"mode"},
+		},
+	})
+
+	assert.Equal(t, genai.TypeArray, schema.Type)
+	require.NotNil(t, schema.Items)
+	assert.Equal(t, genai.TypeObject, schema.Items.Type)
+	assert.Equal(t, []string{"mode"}, schema.Items.Required)
+	assert.Equal(t, []string{"a"}, schema.Items.Properties["mode"].Enum)
+	assert.Equal(t, genai.TypeString, convertGeminiItemSchema(nil).Type)
+}
+
+func TestConvertGeminiItemSchema_DropsOrphanRequired(t *testing.T) {
+	schema := convertGeminiItemSchema(map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"id": map[string]interface{}{"type": "string"},
+			"nested": map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{"name": map[string]interface{}{"type": "string"}},
+				"required":   []interface{}{"ghost"},
+			},
+		},
+		"required": []interface{}{"id", "extra"},
+	})
+
+	assert.Equal(t, []string{"id"}, schema.Required)
+	assert.Empty(t, schema.Properties["nested"].Required)
+}
+
+func TestConvertToolsToGeminiFormat_UntypedArrayItems(t *testing.T) {
+	tests := map[string]map[string]interface{}{
+		"unconstrained":                {},
+		"object without properties":    {"type": "object"},
+		"object with empty properties": {"type": "object", "properties": map[string]interface{}{}},
+		"untyped with anyOf":           {"anyOf": []interface{}{map[string]interface{}{"type": "number"}}},
+		"nested array":                 {"type": "array"},
+		"untyped object property":      {"type": "object", "properties": map[string]interface{}{"value": map[string]interface{}{}}},
+		"integer enum":                 {"type": "integer", "enum": []interface{}{float64(1), float64(2)}},
+		"number minimum":               {"type": "number", "minimum": float64(0)},
+		"nested string pattern": {"type": "object", "properties": map[string]interface{}{
+			"name": map[string]interface{}{"type": "string", "pattern": "^[a-z]+$"},
+		}},
+	}
+
+	for name, items := range tests {
+		t.Run(name, func(t *testing.T) {
+			result := convertToolsToGeminiFormat([]tools.Tool{
+				&mockTool{
+					name: "array_tool",
+					parameters: []tools.Parameter{
+						{Name: "values", Type: tools.ParamTypeArray, Items: items, Required: true},
+					},
+				},
+			})
+
+			require.Len(t, result, 1)
+			require.Len(t, result[0].FunctionDeclarations, 1)
+			decl := result[0].FunctionDeclarations[0]
+			assert.Nil(t, decl.Parameters)
+
+			schema, ok := decl.ParametersJsonSchema.(map[string]interface{})
+			require.True(t, ok)
+			assert.Equal(t, "object", schema["type"])
+			assert.Equal(t, []string{"values"}, schema["required"])
+			properties, ok := schema["properties"].(map[string]interface{})
+			require.True(t, ok)
+			values, ok := properties["values"].(map[string]interface{})
+			require.True(t, ok)
+			assert.Equal(t, items, values["items"])
+		})
+	}
 }

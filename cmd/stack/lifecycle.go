@@ -247,6 +247,9 @@ func runLifecycle(cmd *cobra.Command, opts *lifecycleOptions) error {
 	if err != nil {
 		return err
 	}
+	if opts.affected && len(config.ScriptStacks) != 0 {
+		return fmt.Errorf("%w: --affected requires revision-backed stack declarations; standalone computed stacks are scoped to this invocation", errUtils.ErrInvalidFlag)
+	}
 	manager := authdeferred.NewManager(authdeferred.AuthOptions{Config: &config, Disabled: opts.identity == cfg.IdentityFlagDisabledValue || opts.dryRun})
 	// Only graph selectors are needed now. Vars, hooks, and runtime output
 	// references remain unevaluated until the selected child starts. Custom
@@ -292,9 +295,11 @@ func loadLifecycleConfig(cmd *cobra.Command) (schema.AtmosConfiguration, error) 
 	}
 	// Unlike single-component commands, an empty inventory is a successful
 	// selection, including when every stack was removed in the comparison.
-	config.StackConfigFilesAbsolutePaths, config.StackConfigFilesRelativePaths, _, err = cfg.FindAllStackConfigsInPathsForStack(
-		config, "", config.IncludeStackAbsolutePaths, config.ExcludeStackAbsolutePaths,
+	stackFiles, err := cfg.FindAllStackConfigsInPathsForStack(
+		&config, "", config.IncludeStackAbsolutePaths, config.ExcludeStackAbsolutePaths,
 	)
+	config.StackConfigFilesAbsolutePaths = stackFiles.AbsolutePaths
+	config.StackConfigFilesRelativePaths = stackFiles.RelativePaths
 	if err != nil && !errors.Is(err, errUtils.ErrNoStackManifestsFound) {
 		return config, err
 	}

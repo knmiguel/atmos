@@ -2,19 +2,11 @@ package schema
 
 import (
 	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
-
-// ErrInvalidWorkflowContainer is returned when a workflow `container` value cannot be decoded.
-var ErrInvalidWorkflowContainer = errors.New("invalid workflow container configuration")
-
-// ErrInvalidContainerDriver is returned when a container build step's `driver` value cannot be decoded.
-var ErrInvalidContainerDriver = errors.New("invalid container build driver configuration")
 
 // DescribeWorkflowsItem represents a workflow item in the describe workflows output.
 type DescribeWorkflowsItem struct {
@@ -89,246 +81,6 @@ type ParallelOutputConfig struct {
 	Order       string `yaml:"order,omitempty" json:"order,omitempty" mapstructure:"order"`
 	ShowSummary *bool  `yaml:"show_summary,omitempty" json:"show_summary,omitempty" mapstructure:"show_summary"`
 	Prefix      string `yaml:"prefix,omitempty" json:"prefix,omitempty" mapstructure:"prefix"`
-}
-
-// ContainerMount represents a volume mount for container steps.
-type ContainerMount struct {
-	Type     string `yaml:"type,omitempty" json:"type,omitempty" mapstructure:"type"` // bind, volume, tmpfs.
-	Source   string `yaml:"source,omitempty" json:"source,omitempty" mapstructure:"source"`
-	Target   string `yaml:"target,omitempty" json:"target,omitempty" mapstructure:"target"`
-	ReadOnly bool   `yaml:"read_only,omitempty" json:"read_only,omitempty" mapstructure:"read_only"`
-}
-
-// ContainerPort represents a port mapping for container steps.
-type ContainerPort struct {
-	Host      int    `yaml:"host,omitempty" json:"host,omitempty" mapstructure:"host"`
-	Container int    `yaml:"container,omitempty" json:"container,omitempty" mapstructure:"container"`
-	Protocol  string `yaml:"protocol,omitempty" json:"protocol,omitempty" mapstructure:"protocol"`
-}
-
-// ContainerBuildBakeStep configures a Docker Buildx Bake build action.
-type ContainerBuildBakeStep struct {
-	File    string            `yaml:"file,omitempty" json:"file,omitempty" mapstructure:"file"`
-	Files   []string          `yaml:"files,omitempty" json:"files,omitempty" mapstructure:"files"`
-	Target  string            `yaml:"target,omitempty" json:"target,omitempty" mapstructure:"target"`
-	Targets []string          `yaml:"targets,omitempty" json:"targets,omitempty" mapstructure:"targets"`
-	Set     []string          `yaml:"set,omitempty" json:"set,omitempty" mapstructure:"set"`
-	Vars    map[string]string `yaml:"vars,omitempty" json:"vars,omitempty" mapstructure:"vars"`
-	Load    bool              `yaml:"load,omitempty" json:"load,omitempty" mapstructure:"load"`
-	Push    bool              `yaml:"push,omitempty" json:"push,omitempty" mapstructure:"push"`
-	Print   bool              `yaml:"print,omitempty" json:"print,omitempty" mapstructure:"print"`
-}
-
-// ContainerBuildStep configures a container image build action.
-type ContainerBuildStep struct {
-	Provider         string                  `yaml:"provider,omitempty" json:"provider,omitempty" mapstructure:"provider"`
-	RuntimeAutoStart bool                    `yaml:"runtime_auto_start,omitempty" json:"runtime_auto_start,omitempty" mapstructure:"runtime_auto_start"`
-	Engine           string                  `yaml:"engine,omitempty" json:"engine,omitempty" mapstructure:"engine"`
-	Context          string                  `yaml:"context,omitempty" json:"context,omitempty" mapstructure:"context"`
-	Dockerfile       string                  `yaml:"dockerfile,omitempty" json:"dockerfile,omitempty" mapstructure:"dockerfile"`
-	Tags             []string                `yaml:"tags,omitempty" json:"tags,omitempty" mapstructure:"tags"`
-	BuildArgs        map[string]string       `yaml:"build_args,omitempty" json:"build_args,omitempty" mapstructure:"build_args"`
-	Target           string                  `yaml:"target,omitempty" json:"target,omitempty" mapstructure:"target"`
-	NoCache          bool                    `yaml:"no_cache,omitempty" json:"no_cache,omitempty" mapstructure:"no_cache"`
-	Pull             bool                    `yaml:"pull,omitempty" json:"pull,omitempty" mapstructure:"pull"`
-	Load             bool                    `yaml:"load,omitempty" json:"load,omitempty" mapstructure:"load"`
-	Bake             *ContainerBuildBakeStep `yaml:"bake,omitempty" json:"bake,omitempty" mapstructure:"bake"`
-	Driver           *ContainerDriverConfig  `yaml:"driver,omitempty" json:"driver,omitempty" mapstructure:"driver"`
-	Cache            *ContainerCacheConfig   `yaml:"cache,omitempty" json:"cache,omitempty" mapstructure:"cache"`
-}
-
-// ContainerDriverConfig configures the Buildx builder instance used for build/bake.
-// A bare string value sets Provider with no Opts (see UnmarshalYAML), e.g. `driver: docker-container`.
-type ContainerDriverConfig struct {
-	Name     string            `yaml:"name,omitempty" json:"name,omitempty" mapstructure:"name"`
-	Provider string            `yaml:"provider,omitempty" json:"provider,omitempty" mapstructure:"provider"`
-	Opts     map[string]string `yaml:"opts,omitempty" json:"opts,omitempty" mapstructure:"opts"`
-}
-
-// UnmarshalYAML supports both object syntax and a bare provider string, e.g. `driver: docker-container`.
-func (d *ContainerDriverConfig) UnmarshalYAML(value *yaml.Node) error {
-	switch value.Kind {
-	case yaml.ScalarNode:
-		var provider string
-		if err := value.Decode(&provider); err != nil {
-			return fmt.Errorf("%w: driver must be a mapping or string: %w", ErrInvalidContainerDriver, err)
-		}
-		d.Provider = provider
-		return nil
-	case yaml.MappingNode:
-		type containerDriverConfig ContainerDriverConfig
-		var decoded containerDriverConfig
-		if err := decodeYAMLKnownFields(value, &decoded); err != nil {
-			return fmt.Errorf("%w: driver must be a mapping or string: %w", ErrInvalidContainerDriver, err)
-		}
-		*d = ContainerDriverConfig(decoded)
-		return nil
-	default:
-		return fmt.Errorf("%w: driver must be a mapping or string, got YAML node kind %d", ErrInvalidContainerDriver, value.Kind)
-	}
-}
-
-// ContainerCacheConfig configures Buildx cache import/export sources for a build.
-// Each entry is a raw Buildx cache attribute set (e.g. type, ref, mode, image-manifest, oci-mediatypes).
-type ContainerCacheConfig struct {
-	From []map[string]string `yaml:"from,omitempty" json:"from,omitempty" mapstructure:"from"`
-	To   []map[string]string `yaml:"to,omitempty" json:"to,omitempty" mapstructure:"to"`
-}
-
-// ContainerPushStep configures a container image push action.
-type ContainerPushStep struct {
-	Provider         string   `yaml:"provider,omitempty" json:"provider,omitempty" mapstructure:"provider"`
-	RuntimeAutoStart bool     `yaml:"runtime_auto_start,omitempty" json:"runtime_auto_start,omitempty" mapstructure:"runtime_auto_start"`
-	Image            string   `yaml:"image,omitempty" json:"image,omitempty" mapstructure:"image"`
-	Tags             []string `yaml:"tags,omitempty" json:"tags,omitempty" mapstructure:"tags"`
-}
-
-// ContainerInspectStep configures a container image inspect action that renders
-// curated image metadata.
-type ContainerInspectStep struct {
-	Provider         string `yaml:"provider,omitempty" json:"provider,omitempty" mapstructure:"provider"`
-	RuntimeAutoStart bool   `yaml:"runtime_auto_start,omitempty" json:"runtime_auto_start,omitempty" mapstructure:"runtime_auto_start"`
-	Image            string `yaml:"image,omitempty" json:"image,omitempty" mapstructure:"image"`
-}
-
-// ContainerRestart configures the runtime restart policy for a long-lived
-// container component. It maps to the docker/podman `--restart` flag
-// (`<policy>[:<max_retries>]`). MaxRetries is only meaningful for `on-failure`.
-type ContainerRestart struct {
-	Policy     string `yaml:"policy,omitempty" json:"policy,omitempty" mapstructure:"policy"`                // no, always, on-failure, unless-stopped.
-	MaxRetries int    `yaml:"max_retries,omitempty" json:"max_retries,omitempty" mapstructure:"max_retries"` // on-failure only.
-}
-
-// ContainerHealthCheck configures a container health check, mirroring the Docker
-// Compose `healthcheck` shape. It maps to the docker/podman `--health-*` flags
-// (or `--no-healthcheck` when disabled). Test may be a bare string or a list whose
-// first element is `NONE`, `CMD`, or `CMD-SHELL`; a bare string / unprefixed list
-// is treated as `CMD-SHELL`. Duration fields accept Go duration strings (e.g. `30s`).
-type ContainerHealthCheck struct {
-	Test          []string `yaml:"test,omitempty" json:"test,omitempty" mapstructure:"test"`                               // string or [NONE|CMD|CMD-SHELL, ...].
-	Interval      string   `yaml:"interval,omitempty" json:"interval,omitempty" mapstructure:"interval"`                   // e.g. 30s.
-	Timeout       string   `yaml:"timeout,omitempty" json:"timeout,omitempty" mapstructure:"timeout"`                      // e.g. 10s.
-	Retries       int      `yaml:"retries,omitempty" json:"retries,omitempty" mapstructure:"retries"`                      // consecutive failures before unhealthy.
-	StartPeriod   string   `yaml:"start_period,omitempty" json:"start_period,omitempty" mapstructure:"start_period"`       // grace period before failures count.
-	StartInterval string   `yaml:"start_interval,omitempty" json:"start_interval,omitempty" mapstructure:"start_interval"` // probe interval during the start period.
-	Disable       bool     `yaml:"disable,omitempty" json:"disable,omitempty" mapstructure:"disable"`                      // disable any image healthcheck.
-}
-
-// ContainerRunStep configures a one-shot container run action.
-type ContainerRunStep struct {
-	Image            string `yaml:"image,omitempty" json:"image,omitempty" mapstructure:"image"`
-	Command          string `yaml:"command,omitempty" json:"command,omitempty" mapstructure:"command"`
-	Shell            string `yaml:"shell,omitempty" json:"shell,omitempty" mapstructure:"shell"`
-	Provider         string `yaml:"provider,omitempty" json:"provider,omitempty" mapstructure:"provider"`
-	RuntimeAutoStart bool   `yaml:"runtime_auto_start,omitempty" json:"runtime_auto_start,omitempty" mapstructure:"runtime_auto_start"`
-	// Runtime is the nested per-instance runtime block (e.g. `runtime.host: true` for
-	// Docker-out-of-Docker). Mirrors the global `container.runtime` config.
-	Runtime           *ContainerRuntimeConfig `yaml:"runtime,omitempty" json:"runtime,omitempty" mapstructure:"runtime"`
-	Pull              string                  `yaml:"pull,omitempty" json:"pull,omitempty" mapstructure:"pull"`
-	Workspace         string                  `yaml:"workspace,omitempty" json:"workspace,omitempty" mapstructure:"workspace"`
-	WorkspaceReadOnly bool                    `yaml:"workspace_read_only,omitempty" json:"workspace_read_only,omitempty" mapstructure:"workspace_read_only"`
-	Cleanup           string                  `yaml:"cleanup,omitempty" json:"cleanup,omitempty" mapstructure:"cleanup"`
-	User              string                  `yaml:"user,omitempty" json:"user,omitempty" mapstructure:"user"`
-	RunArgs           []string                `yaml:"run_args,omitempty" json:"run_args,omitempty" mapstructure:"run_args"`
-	Mounts            []ContainerMount        `yaml:"mounts,omitempty" json:"mounts,omitempty" mapstructure:"mounts"`
-	Ports             []ContainerPort         `yaml:"ports,omitempty" json:"ports,omitempty" mapstructure:"ports"`
-	Env               map[string]string       `yaml:"env,omitempty" json:"env,omitempty" mapstructure:"env"`
-	Restart           *ContainerRestart       `yaml:"restart,omitempty" json:"restart,omitempty" mapstructure:"restart"`
-	HealthCheck       *ContainerHealthCheck   `yaml:"healthcheck,omitempty" json:"healthcheck,omitempty" mapstructure:"healthcheck"`
-}
-
-// WorkflowContainer configures a workflow-level container-backed sandbox or a
-// step-level container override. A YAML value of `false` disables inheritance.
-type WorkflowContainer struct {
-	Enabled           *bool             `yaml:"-" json:"-" mapstructure:"-"`
-	Image             string            `yaml:"image,omitempty" json:"image,omitempty" mapstructure:"image"`
-	Shell             string            `yaml:"shell,omitempty" json:"shell,omitempty" mapstructure:"shell"`
-	Provider          string            `yaml:"provider,omitempty" json:"provider,omitempty" mapstructure:"provider"`
-	RuntimeAutoStart  bool              `yaml:"runtime_auto_start,omitempty" json:"runtime_auto_start,omitempty" mapstructure:"runtime_auto_start"`
-	Pull              string            `yaml:"pull,omitempty" json:"pull,omitempty" mapstructure:"pull"`
-	Workspace         string            `yaml:"workspace,omitempty" json:"workspace,omitempty" mapstructure:"workspace"`
-	WorkspaceReadOnly bool              `yaml:"workspace_read_only,omitempty" json:"workspace_read_only,omitempty" mapstructure:"workspace_read_only"`
-	Cleanup           string            `yaml:"cleanup,omitempty" json:"cleanup,omitempty" mapstructure:"cleanup"`
-	User              string            `yaml:"user,omitempty" json:"user,omitempty" mapstructure:"user"`
-	RunArgs           []string          `yaml:"run_args,omitempty" json:"run_args,omitempty" mapstructure:"run_args"`
-	Mounts            []ContainerMount  `yaml:"mounts,omitempty" json:"mounts,omitempty" mapstructure:"mounts"`
-	Ports             []ContainerPort   `yaml:"ports,omitempty" json:"ports,omitempty" mapstructure:"ports"`
-	Env               map[string]string `yaml:"env,omitempty" json:"env,omitempty" mapstructure:"env"`
-}
-
-// UnmarshalYAML supports both object syntax and `container: false`.
-func (c *WorkflowContainer) UnmarshalYAML(value *yaml.Node) error {
-	switch value.Kind {
-	case yaml.ScalarNode:
-		var enabled bool
-		if err := value.Decode(&enabled); err != nil {
-			return fmt.Errorf("%w: container must be a mapping or boolean: %w", ErrInvalidWorkflowContainer, err)
-		}
-		c.Enabled = &enabled
-		return nil
-	case yaml.MappingNode:
-		type workflowContainer WorkflowContainer
-		var decoded workflowContainer
-		if err := decodeYAMLKnownFields(value, &decoded); err != nil {
-			return fmt.Errorf("%w: container must be a mapping or boolean: %w", ErrInvalidWorkflowContainer, err)
-		}
-		*c = WorkflowContainer(decoded)
-		return nil
-	default:
-		return fmt.Errorf("%w: container must be a mapping or boolean, got YAML node kind %d", ErrInvalidWorkflowContainer, value.Kind)
-	}
-}
-
-// workflowContainerJSON mirrors WorkflowContainer's fields for JSON
-// marshaling, adding an explicit "enabled" key. WorkflowContainer's own
-// struct tag hides Enabled from JSON (`json:"-"`) because it's normally
-// populated only by UnmarshalYAML's polymorphic bool-or-mapping decode, not
-// by generic reflection-based decoding. That's fine for the YAML config-load
-// path, but it means a generic JSON-based deep copy -- e.g.
-// cmd/cmd_utils.go's cloneCommand, which round-trips a schema.Command
-// (including any step's Container) through json.Marshal/json.Unmarshal to
-// give each custom command's Cobra closure an independent copy -- silently
-// dropped a step's `container: false` opt-out: Enabled came back nil, which
-// IsEnabled() treats as enabled, inverting the opt-out. MarshalJSON/
-// UnmarshalJSON below make WorkflowContainer round-trip through JSON
-// losslessly, the same way UnmarshalYAML already does for YAML.
-type workflowContainerJSON struct {
-	Enabled           *bool             `json:"enabled,omitempty"`
-	Image             string            `json:"image,omitempty"`
-	Shell             string            `json:"shell,omitempty"`
-	Provider          string            `json:"provider,omitempty"`
-	RuntimeAutoStart  bool              `json:"runtime_auto_start,omitempty"`
-	Pull              string            `json:"pull,omitempty"`
-	Workspace         string            `json:"workspace,omitempty"`
-	WorkspaceReadOnly bool              `json:"workspace_read_only,omitempty"`
-	Cleanup           string            `json:"cleanup,omitempty"`
-	User              string            `json:"user,omitempty"`
-	RunArgs           []string          `json:"run_args,omitempty"`
-	Mounts            []ContainerMount  `json:"mounts,omitempty"`
-	Ports             []ContainerPort   `json:"ports,omitempty"`
-	Env               map[string]string `json:"env,omitempty"`
-}
-
-// MarshalJSON serializes Enabled alongside the rest of the fields; see
-// workflowContainerJSON for why this is needed.
-func (c *WorkflowContainer) MarshalJSON() ([]byte, error) {
-	return json.Marshal(workflowContainerJSON(*c))
-}
-
-// UnmarshalJSON is the counterpart to MarshalJSON; see workflowContainerJSON
-// for why this is needed.
-func (c *WorkflowContainer) UnmarshalJSON(data []byte) error {
-	var decoded workflowContainerJSON
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidWorkflowContainer, err)
-	}
-	*c = WorkflowContainer(decoded)
-	return nil
-}
-
-// IsEnabled reports whether the container config should be applied.
-func (c *WorkflowContainer) IsEnabled() bool {
-	return c != nil && (c.Enabled == nil || *c.Enabled)
 }
 
 // WorkflowStep represents a single step in a workflow.
@@ -453,13 +205,16 @@ type WorkflowStep struct {
 	Code int `yaml:"code,omitempty" json:"code,omitempty" mapstructure:"code"` // Exit code for exit step type.
 
 	// HTTP step type fields (type: http; also accepts the alias type: webhook).
-	URL     string            `yaml:"url,omitempty" json:"url,omitempty" mapstructure:"url"`             // Request URL (required, supports templates).
-	Method  string            `yaml:"method,omitempty" json:"method,omitempty" mapstructure:"method"`    // HTTP method/verb: GET (default), POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
-	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty" mapstructure:"headers"` // Request headers (supports templates).
-	Query   map[string]string `yaml:"query,omitempty" json:"query,omitempty" mapstructure:"query"`       // Query-string parameters (supports templates).
-	Body    string            `yaml:"body,omitempty" json:"body,omitempty" mapstructure:"body"`          // Raw request body (supports templates); mutually exclusive with form.
-	Form    map[string]string `yaml:"form,omitempty" json:"form,omitempty" mapstructure:"form"`          // Form/JSON body params; mutually exclusive with body.
-	Expect  *HTTPExpect       `yaml:"expect,omitempty" json:"expect,omitempty" mapstructure:"expect"`    // Success criteria; defaults to any 2xx.
+	URL          string            `yaml:"url,omitempty" json:"url,omitempty" mapstructure:"url"`                               // Request URL (required, supports templates).
+	Method       string            `yaml:"method,omitempty" json:"method,omitempty" mapstructure:"method"`                      // HTTP method/verb: GET (default), POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
+	Headers      map[string]string `yaml:"headers,omitempty" json:"headers,omitempty" mapstructure:"headers"`                   // Request headers (supports templates).
+	Query        map[string]string `yaml:"query,omitempty" json:"query,omitempty" mapstructure:"query"`                         // Query-string parameters (supports templates).
+	Body         string            `yaml:"body,omitempty" json:"body,omitempty" mapstructure:"body"`                            // Raw request body (supports templates); mutually exclusive with form.
+	Form         map[string]string `yaml:"form,omitempty" json:"form,omitempty" mapstructure:"form"`                            // Form/JSON body params; mutually exclusive with body.
+	Expect       *Expect           `yaml:"expect,omitempty" json:"expect,omitempty" mapstructure:"expect"`                      // Success criteria: HTTP status/response, or command stdout/stderr/output.
+	ResponseFile string            `yaml:"response_file,omitempty" json:"response_file,omitempty" mapstructure:"response_file"` // Path that receives the streamed response body (relative to the working directory); replaced only when the request succeeds.
+	Checksum     string            `yaml:"checksum,omitempty" json:"checksum,omitempty" mapstructure:"checksum"`                // Expected digest of the response_file body as <algorithm>:<hex> (md5, sha1, sha256, or sha512).
+	Check        *bool             `yaml:"check,omitempty" json:"check,omitempty" mapstructure:"check"`                         // Whether an unexpected status or transport error fails the step (default true); false returns it as the result.
 
 	// TapeExpanded distinguishes generated children from explicitly supplied steps during repeated validation.
 	TapeExpanded bool `yaml:"-" json:"-" mapstructure:"-"`
@@ -523,6 +278,28 @@ type WorkflowStep struct {
 	// permission bits. See docs/prd/archive-step.md.
 	Mtime string `yaml:"mtime,omitempty" json:"mtime,omitempty" mapstructure:"mtime"`
 
+	// Artifact step fields (type: artifact). Action, Source, and Destination reuse the container,
+	// workdir/archive, and archive fields; Source must be a plain string path for this step. The
+	// step's own Name, Output, and Artifacts keep their runner meaning: the artifact's name is
+	// ArtifactName, its kind ArtifactKind. A list or search step's scalar `query:` is SearchQuery.
+
+	Repository     string                `yaml:"repository,omitempty" json:"repository,omitempty" mapstructure:"repository"`                                 // Configured artifact repository alias.
+	ArtifactName   string                `yaml:"artifact_name,omitempty" json:"artifact_name,omitempty" mapstructure:"artifact_name"`                        // Artifact name (publish; list restricts to one name).
+	Version        string                `yaml:"version,omitempty" json:"version,omitempty" mapstructure:"version"`                                          // Artifact version (publish).
+	ArtifactKind   string                `yaml:"artifact_kind,omitempty" json:"artifact_kind,omitempty" mapstructure:"artifact_kind"`                        // Artifact kind (publish); defaults to files.
+	Force          bool                  `yaml:"force,omitempty" json:"force,omitempty" mapstructure:"force"`                                                // Replace conflicting state (publish, pull, copy).
+	ArtifactDryRun bool                  `yaml:"dry_run,omitempty" json:"dry_run,omitempty" mapstructure:"dry_run"`                                          // Validate and plan a publication without writing. Distinct from DryRun, which executors set.
+	Metadata       *ArtifactStepMetadata `yaml:"metadata,omitempty" json:"metadata,omitempty" mapstructure:"metadata"`                                       // Publish metadata (labels).
+	Labels         any                   `yaml:"labels,omitempty" json:"labels,omitempty" mapstructure:"labels" jsonschema:"oneof_type=string;array;object"` // List and search label selectors: a key=value string, a list of them, or a mapping.
+	Readme         string                `yaml:"readme,omitempty" json:"readme,omitempty" mapstructure:"readme"`                                             // README path, relative to the publish source directory.
+	Changelog      string                `yaml:"changelog,omitempty" json:"changelog,omitempty" mapstructure:"changelog"`                                    // CHANGELOG path, relative to the publish source directory.
+	Ref            string                `yaml:"ref,omitempty" json:"ref,omitempty" mapstructure:"ref"`                                                      // Artifact reference: name:version or name@sha256:<digest>.
+	From           string                `yaml:"from,omitempty" json:"from,omitempty" mapstructure:"from"`                                                   // Copy source repository alias.
+	To             string                `yaml:"to,omitempty" json:"to,omitempty" mapstructure:"to"`                                                         // Copy destination repository alias.
+	Document       string                `yaml:"document,omitempty" json:"document,omitempty" mapstructure:"document"`                                       // Document to show: readme or changelog.
+	SearchQuery    string                `yaml:"-" json:"search_query,omitempty" mapstructure:"search_query"`                                                // Search text, decoded from a scalar `query:`.
+	Refresh        bool                  `yaml:"refresh,omitempty" json:"refresh,omitempty" mapstructure:"refresh"`                                          // Bypass cached discovery snapshots (list, search).
+
 	// JUnit step fields.
 	Files []string `yaml:"files,omitempty" json:"files,omitempty" mapstructure:"files"` // Glob(s) of JUnit XML files to summarize/annotate (junit step type).
 
@@ -562,6 +339,11 @@ type WorkflowStep struct {
 	// sets the style color instead. In v1 the validator accepts `background: true` only
 	// on `type: container` steps.
 	BackgroundAsync bool `yaml:"-" json:"background_async,omitempty" mapstructure:"background_async"`
+	// Ready is the readiness check of a `background: true` shell step: a pattern matched against
+	// the combined output, or a mapping of stdout/stderr/output to patterns. The step is ready the
+	// first time its output matches; `wait`, `wait-all`, and the implicit gate before the next
+	// foreground step block until then. Without it, a background step is ready once started.
+	Ready *StepReady `yaml:"ready,omitempty" json:"ready,omitempty" mapstructure:"ready"`
 	// For lists the background step name(s) a `wait`/`cancel` action step targets.
 	// Accepts a scalar or a sequence in YAML.
 	For []string `yaml:"-" json:"for,omitempty" mapstructure:"for"`
@@ -602,6 +384,8 @@ func (step *WorkflowStep) UnmarshalYAML(value *yaml.Node) error {
 		color:     &step.Background,
 		forList:   &step.For,
 		steps:     &step.Steps,
+		query:     &step.Query,
+		search:    &step.SearchQuery,
 		generic:   &step.With,
 		container: containerActionTargets{Build: &step.Build, Run: &step.Run, Push: &step.Push, Inspect: &step.Inspect},
 	})
@@ -615,6 +399,7 @@ type stepPolyNodes struct {
 	background *yaml.Node
 	forNode    *yaml.Node
 	steps      *yaml.Node
+	query      *yaml.Node
 }
 
 // stepPolyTargets bundles the destinations a step exposes for its polymorphic keys.
@@ -629,6 +414,8 @@ type stepPolyTargets struct {
 	color     *string
 	forList   *[]string
 	steps     *[]WorkflowStep
+	query     *map[string]string
+	search    *string
 	generic   *map[string]any
 	container containerActionTargets
 }
@@ -642,7 +429,8 @@ func splitStepPolymorphicNodes(value *yaml.Node) (stepPolyNodes, *yaml.Node) {
 	backgroundNode, sanitized := splitMappingField(sanitized, "background")
 	forNode, sanitized := splitMappingField(sanitized, "for")
 	stepsNode, sanitized := splitMappingField(sanitized, "steps")
-	return stepPolyNodes{output: outputNode, prompt: promptNode, with: withNode, background: backgroundNode, forNode: forNode, steps: stepsNode}, sanitized
+	queryNode, sanitized := splitMappingField(sanitized, taskMapKeyQuery)
+	return stepPolyNodes{output: outputNode, prompt: promptNode, with: withNode, background: backgroundNode, forNode: forNode, steps: stepsNode, query: queryNode}, sanitized
 }
 
 // applyStepPolymorphicNodes decodes the extracted nodes into the step's targets.
@@ -661,6 +449,9 @@ func applyStepPolymorphicNodes(nodes stepPolyNodes, stepType, action string, t *
 		return err
 	}
 	if err := decodeWorkflowStepList(nodes.steps, t.steps); err != nil {
+		return err
+	}
+	if err := decodeStepQuery(nodes.query, stepType, t.query, t.search); err != nil {
 		return err
 	}
 	return decodeStepWith(nodes.with, stepType, action, t)
@@ -748,6 +539,8 @@ func decodeStepBackground(node *yaml.Node, async *bool, color *string) error {
 // decodeStringOrSlice decodes a YAML scalar into a single-element slice or a
 // sequence into a slice, so keys like `for:` accept `for: x` and `for: [x, y]`.
 func decodeStringOrSlice(node *yaml.Node, out *[]string) error {
+	// An alias decodes like the value its anchor names.
+	node = resolveYAMLAlias(node)
 	if node == nil {
 		return nil
 	}
@@ -795,7 +588,7 @@ func decodeContainerWith(node *yaml.Node, action string, t containerActionTarget
 }
 
 // decodeYAMLInto decodes a YAML node into a freshly allocated T and stores it
-// in dst, rejecting any field not defined on T (e.g. a typo'd `platforms:` on
+// in dst, rejecting any field not defined on T (e.g. an unsupported `secrets:` on
 // a `with:` block that only supports `context`/`tags`/etc.) rather than
 // silently dropping it. See decodeYAMLKnownFields for why plain node.Decode
 // can't do this.
@@ -902,14 +695,36 @@ func mapHasKey(m map[string]any, key string) bool {
 	return ok
 }
 
-// HTTPExpect defines success criteria for an http step.
-// When unset, any 2xx response is considered a success.
-type HTTPExpect struct {
+// Expect defines the success criteria of a step or Atmos Automation Language call. `expect`
+// says what success looks like, and `retry` says what happens when an attempt does not succeed.
+//
+// An http step uses Status and Response; when both are unset, any 2xx response succeeds. A shell
+// step and exec.run use Stdout, Stderr, and Output, which apply after the command exits with code
+// 0. Every pattern list that is set must have at least one matching pattern. Patterns may be
+// written as /.../ literals (surrounding slashes are stripped) or bare regex strings. Command
+// output patterns match in multiline mode, so ^ and $ anchor at line boundaries.
+type Expect struct {
 	// Status lists acceptable HTTP status codes. When set, the response status must be in this list.
 	Status []int `yaml:"status,omitempty" json:"status,omitempty" mapstructure:"status"`
 	// Response lists regular expressions; when set, the response body must match at least one.
-	// Patterns may be written as /.../ literals (surrounding slashes are stripped) or bare regex strings.
 	Response []string `yaml:"response,omitempty" json:"response,omitempty" mapstructure:"response"`
+	// Stdout lists regular expressions; when set, the command's stdout must match at least one.
+	Stdout []string `yaml:"stdout,omitempty" json:"stdout,omitempty" mapstructure:"stdout"`
+	// Stderr lists regular expressions; when set, the command's stderr must match at least one.
+	Stderr []string `yaml:"stderr,omitempty" json:"stderr,omitempty" mapstructure:"stderr"`
+	// Output lists regular expressions; when set, the command's stdout and stderr together must
+	// match at least one. Stdout comes first, then stderr.
+	Output []string `yaml:"output,omitempty" json:"output,omitempty" mapstructure:"output"`
+}
+
+// HasCommandCriteria reports whether expect declares any command-output criteria.
+func (e *Expect) HasCommandCriteria() bool {
+	return e != nil && (len(e.Stdout) > 0 || len(e.Stderr) > 0 || len(e.Output) > 0)
+}
+
+// HasHTTPCriteria reports whether expect declares any HTTP response criteria.
+func (e *Expect) HasHTTPCriteria() bool {
+	return e != nil && (len(e.Status) > 0 || len(e.Response) > 0)
 }
 
 // CastOutput defines output artifact paths for a cast workflow step.

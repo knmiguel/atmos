@@ -13,6 +13,7 @@ import (
 	"go.starlark.net/syntax"
 
 	errUtils "github.com/cloudposse/atmos/errors"
+	log "github.com/cloudposse/atmos/pkg/logger"
 	"github.com/cloudposse/atmos/pkg/perf"
 	"github.com/cloudposse/atmos/pkg/script"
 	"github.com/cloudposse/atmos/pkg/script/starlark/internal/convert"
@@ -146,13 +147,17 @@ func fenced(text string) string {
 }
 
 // scriptError is the single place where ErrStarlark joins the chain. EvalErrors contribute
-// their one-line message plus the backtrace as a fenced explanation; cancellation and
+// their one-line message plus a fenced backtrace for interpreter errors. Deliberate
+// rejections keep their native diagnostics and log the trace at debug level. Cancellation and
 // deadline errors stay reachable through errors.Is. Paths under projectRoot are shown relative
 // to it (display only).
 func scriptError(ctx context.Context, err error, projectRoot string) error {
 	var usage *script.UsageFailure
 	if errors.As(err, &usage) {
 		return usage.Err
+	}
+	if refused, ok := hostRefusalError(err); ok {
+		return refused
 	}
 	cause := withContext(ctx, err)
 	recursion := isRecursionError(err)
@@ -166,9 +171,8 @@ func scriptError(ctx context.Context, err error, projectRoot string) error {
 		builder = errUtils.Build(displayError(projectRoot, cause))
 	}
 	script.EnrichDiagnostics(builder, cause)
-	var eval *starlark.EvalError
-	if errors.As(err, &eval) {
-		builder.WithExplanation(fenced(backtraceText(eval, projectRoot)))
+	if detail := evalDetail(err, projectRoot); detail != "" {
+		builder.WithExplanation(detail)
 	}
 	if recursion {
 		builder.WithHint(recursionHint)
@@ -260,12 +264,45 @@ func evalMessage(err error) string {
 	return err.Error()
 }
 
-// evalDetail returns the backtrace explanation of err, if it carries one. Paths under projectRoot
-// are shown relative to it.
+// evalDetail returns an interpreter error's backtrace explanation. Deliberately raised
+// failures log their trace at debug level instead. Paths under projectRoot are relative.
 func evalDetail(err error, projectRoot string) string {
 	var eval *starlark.EvalError
 	if errors.As(err, &eval) {
+		if raised(err) {
+			log.Debug("Starlark failure traceback", "traceback", backtraceText(eval, projectRoot))
+			return ""
+		}
 		return fenced(backtraceText(eval, projectRoot))
 	}
 	return ""
+}
+
+// hostRefusalError reports a host refusal without a traceback when the refusal is what stopped the
+// script. When deferred calls also failed, combineDeferred has wrapped the body's error together
+// with their failures; those failures stay in the error chain and the message, after the refusal,
+// so cleanup problems are not lost. A refusal raised only by a deferred call does not take over:
+// the body's own error is still the primary failure, so it reports false and the error is shown
+// as any other script error.
+func hostRefusalError(err error) (error, bool) {
+	var refusal *script.HostRefusal
+	if !errors.As(err, &refusal) {
+		return nil, false
+	}
+	var combined *failure
+	if !errors.As(err, &combined) || len(combined.causes) < 2 {
+		return refusal.Err, true
+	}
+	if !errors.As(combined.causes[0], &refusal) {
+		return nil, false
+	}
+	cleanup := combined.causes[1:]
+	messages := make([]string, 0, len(cleanup))
+	for _, failure := range cleanup {
+		messages = append(messages, failure.Error())
+	}
+	return errUtils.Build(refusal.Err).
+		WithCause(errors.Join(cleanup...)).
+		WithExplanation("Deferred calls also failed:\n" + strings.Join(messages, "\n")).
+		Err(), true
 }

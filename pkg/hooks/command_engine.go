@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -704,6 +705,7 @@ func buildAtmosEnv(ctx *ExecContext, outputFile, outputDir string) map[string]st
 	for k, v := range OutcomeEnv(ctx.Outcome) {
 		env[k] = v
 	}
+	maps.Copy(env, ctx.OperationEnv)
 	if ctx.HookDepth > 0 {
 		env[HookDepthEnvVar] = strconv.Itoa(ctx.HookDepth)
 	}
@@ -988,20 +990,26 @@ func ApplyOnFailure(ctx *ExecContext, runErr error) error {
 	return applyOnFailure(ctx, runErr)
 }
 
-// applyOnFailure returns nil or an error depending on the configured failure
-// mode. "warn" (default) logs and returns nil; "fail" propagates the error;
-// "ignore" drops it entirely.
-func applyOnFailure(ctx *ExecContext, runErr error) error {
-	mode := ctx.Hook.OnFailure
-	if mode == "" && ctx.Kind != nil {
-		mode = ctx.Kind.OnFailure
+// hookDisplayName names the failing hook for error messages, falling back to the hook's
+// kind when the execution context carries no name (directly constructed contexts).
+func hookDisplayName(ctx *ExecContext) string {
+	if ctx.HookName != "" {
+		return fmt.Sprintf("%q", ctx.HookName)
 	}
-	if mode == "" {
-		mode = OnFailureWarn
+	return fmt.Sprintf("%q", ctx.Hook.Kind)
+}
+
+// applyOnFailure returns nil or an error depending on the effective failure
+// mode (see EffectiveOnFailure). "warn" (the default for most kinds) logs and returns nil;
+// "fail" propagates the error; "ignore" drops it entirely.
+func applyOnFailure(ctx *ExecContext, runErr error) error {
+	mode, err := EffectiveOnFailure(ctx.Hook, ctx.Kind, ctx.Event, editionPin(ctx.AtmosConfig))
+	if err != nil {
+		return errors.Join(runErr, err)
 	}
 	switch mode {
 	case OnFailureFail:
-		return fmt.Errorf("hook (kind %s) failed: %w", ctx.Hook.Kind, runErr)
+		return fmt.Errorf("hook %s (kind %s, event %s) failed: %w", hookDisplayName(ctx), ctx.Hook.Kind, ctx.Event.Normalize(), runErr)
 	case OnFailureIgnore:
 		log.Debug(
 			"Hook command failed (ignored per on_failure)",

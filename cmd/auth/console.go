@@ -27,6 +27,7 @@ import (
 	"github.com/cloudposse/atmos/pkg/flags"
 	log "github.com/cloudposse/atmos/pkg/logger"
 	"github.com/cloudposse/atmos/pkg/perf"
+	"github.com/cloudposse/atmos/pkg/policy/guard"
 	"github.com/cloudposse/atmos/pkg/schema"
 	"github.com/cloudposse/atmos/pkg/telemetry"
 	"github.com/cloudposse/atmos/pkg/ui"
@@ -58,7 +59,7 @@ credentials and opens it in your default browser. Supports AWS, Azure, GCP, and 
 that implement console access.`,
 	Example:            authConsoleUsageMarkdown,
 	RunE:               executeAuthConsoleCommand,
-	FParseErrWhitelist: struct{ UnknownFlags bool }{UnknownFlags: false},
+	FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: false},
 }
 
 func init() {
@@ -139,6 +140,9 @@ func executeAuthConsoleCommand(cmd *cobra.Command, args []string) error {
 	// Try to use cached credentials first (passive check, no prompts).
 	// Only authenticate if cached credentials are not available or expired.
 	whoami, err := authManager.GetCachedCredentials(ctx, identityName)
+	if guard.IsCredentialPolicyFailure(err) {
+		return err
+	}
 	if err != nil {
 		log.Debug("No valid cached credentials found, authenticating", "identity", identityName, "error", err)
 		// No valid cached credentials - perform full authentication.
@@ -225,7 +229,7 @@ func handleBrowserOpen(consoleURL string, skipOpen bool, opener browser.Opener) 
 			// Show URL on error so user can manually open it.
 			printConsoleURL(consoleURL)
 			ui.Warningf("Failed to open browser: %v", err)
-			ui.Writeln("Please copy the URL above and open it manually.")
+			ui.Writeln("Use the link above to open the console manually.")
 		} else {
 			ui.Success("Opened console in browser")
 		}
@@ -269,13 +273,19 @@ func printConsoleInfo(whoami *types.WhoamiInfo, duration time.Duration, showURL 
 	}
 }
 
-// printConsoleURL prints the console URL in a formatted way.
+// consoleLinkLabel introduces the console URL and is the clickable text when
+// the URL is delivered as a terminal hyperlink.
+const consoleLinkLabel = "Open console"
+
+// printConsoleURL hands the console sign-in URL to the user. Federation URLs
+// run to well over a thousand characters, so the URL is delivered in the form
+// `settings.terminal.links` selects: a short clickable link, a clipboard copy,
+// or the raw URL.
 func printConsoleURL(consoleURL string) {
 	defer perf.Track(nil, "auth.printConsoleURL")()
 
-	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.GetCurrentColorScheme().TextMuted))
-	urlStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.GetCurrentColorScheme().Link))
-	ui.Writef("\n%s\n%s\n", labelStyle.Render("Console URL:"), urlStyle.Render(consoleURL))
+	ui.Writeln("")
+	ui.WriteLinkPrompt(ui.LinkPrompt{URL: consoleURL, Label: consoleLinkLabel})
 }
 
 // getConsoleProvider returns a ConsoleAccessProvider for the given identity.
@@ -296,7 +306,7 @@ func getConsoleProvider(authManager types.AuthManager, identityName string) (typ
 		// session token, so credential_process helpers must return temporary credentials.
 		generator := awsAuth.NewConsoleURLGenerator(nil)
 		return generator, nil
-	case types.ProviderKindAzureOIDC, types.ProviderKindAzureCLI, types.ProviderKindAzureDeviceCode:
+	case types.ProviderKindAzureOIDC, types.ProviderKindAzureCLI, types.ProviderKindAzureDeviceCode, types.ProviderKindAzureInteractive:
 		// Return Azure console URL generator.
 		generator := azureAuth.NewConsoleURLGenerator()
 		return generator, nil
@@ -338,6 +348,11 @@ func resolveIdentityName(cmd *cobra.Command, v *viper.Viper, authManager types.A
 	// If flag wasn't provided, check Viper for env var fallback.
 	if identityName == "" {
 		identityName = v.GetString(IdentityFlagName)
+	}
+
+	// `--identity=false` disables authentication, which leaves no console to open.
+	if err := checkIdentityNotDisabled("console", identityName); err != nil {
+		return "", err
 	}
 
 	// Check if user wants to interactively select identity.

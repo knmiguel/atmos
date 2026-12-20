@@ -71,8 +71,14 @@ func knownFields(fields []string) []string {
 }
 
 var (
-	alertFields    = stepYAMLFields(contentField)
-	archiveFields  = stepYAMLFields("Action", "Source", "Destination", "Format", "Subpath", "Include", "Exclude", "Mtime")
+	alertFields   = stepYAMLFields(contentField)
+	archiveFields = stepYAMLFields("Action", "Source", "Destination", "Format", "Subpath", "Include", "Exclude", "Mtime")
+	// The artifact step reads these fields. The search text is the scalar form of the polymorphic
+	// `query` key, which has no YAML tag of its own, so it is listed explicitly.
+	artifactFields = append(stepYAMLFields(
+		"Action", "Source", "Repository", "ArtifactName", "Version", "ArtifactKind", "Force", "ArtifactDryRun",
+		"Metadata", "Labels", "Readme", "Changelog", "Ref", "Destination", "From", "To", "Document", "Refresh",
+	), "query")
 	atmosFields    = stepYAMLFields("Command", "Stack", "Viewport")
 	chooseFields   = stepYAMLFields("Prompt", "Options", "Default")
 	confirmFields  = stepYAMLFields("Prompt", "Default")
@@ -82,7 +88,7 @@ var (
 	exitFields     = stepYAMLFields("Code", contentField)
 	fileFields     = stepYAMLFields("Prompt", "Default", "Path", "Extensions")
 	filterFields   = stepYAMLFields("Prompt", "Options", "Default", "Multiple", "Limit")
-	httpFields     = stepYAMLFields("URL", "Method", "Headers", "Query", "Body", "Form", "Expect")
+	httpFields     = stepYAMLFields("URL", "Method", "Headers", "Query", "Body", "Form", "Expect", "ResponseFile", "Checksum", "Check")
 	inputFields    = stepYAMLFields("Prompt", "Default", "Placeholder", "Password")
 	joinFields     = stepYAMLFields(contentField, "Options", "Separator")
 	junitFields    = stepYAMLFields("Action", "Files", "Title")
@@ -91,7 +97,7 @@ var (
 	requireFields  = stepYAMLFields("Tools", "Files", "Dirs", "Hint")
 	sayFields      = stepYAMLFields(contentField, "Voice", "Rate", "Print")
 	scriptFields   = stepYAMLFields("Script", "Source", "Interpreter", "Viewport")
-	shellFields    = stepYAMLFields("Command", "Interactive", "Tty", "Viewport")
+	shellFields    = stepYAMLFields("Command", "Interactive", "Tty", "Viewport", "Expect")
 	spinFields     = stepYAMLFields("Command", "Title")
 	storeFields    = stepYAMLFields("Action", "Component", "Stack")
 	tableFields    = stepYAMLFields(contentField, "Data", "Columns", "Title")
@@ -113,6 +119,13 @@ func (h *ArchiveHandler) KnownFields() []string {
 	defer perf.Track(nil, "step.ArchiveHandler.KnownFields")()
 
 	return knownFields(archiveFields)
+}
+
+// KnownFields lists the fields the artifact step reads.
+func (h *ArtifactHandler) KnownFields() []string {
+	defer perf.Track(nil, "step.ArtifactHandler.KnownFields")()
+
+	return knownFields(artifactFields)
 }
 
 // KnownFields lists the fields the atmos step reads.

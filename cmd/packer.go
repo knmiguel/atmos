@@ -16,7 +16,7 @@ var packerCmd = &cobra.Command{
 	Aliases:            []string{"pk"},
 	Short:              "Manage packer-based machine images for multiple platforms",
 	Long:               `Run Packer commands for creating identical machine images for multiple platforms from a single source configuration.`,
-	FParseErrWhitelist: struct{ UnknownFlags bool }{UnknownFlags: true},
+	FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
 	Args:               cobra.NoArgs,
 }
 
@@ -30,6 +30,11 @@ func init() {
 	packerCmd.PersistentFlags().StringP("template", "t", "", "Packer template for building machine images")
 	packerCmd.PersistentFlags().StringP("query", "q", "", "YQ expression to read an output from the Packer manifest")
 	flags.RegisterComponentCommandFlags(packerCmd, "packer")
+	// Register --dry-run so Cobra parses it into info.DryRun. As an unknown flag, the
+	// FParseErrWhitelist above silently dropped it, so `packer build --dry-run` ran a real build.
+	flags.NewStandardParser(
+		flags.WithBoolFlag("dry-run", "", false, "Preview the Packer invocation without executing Packer"),
+	).RegisterPersistentFlags(packerCmd)
 
 	AddStackCompletion(packerCmd)
 	RootCmd.AddCommand(packerCmd)

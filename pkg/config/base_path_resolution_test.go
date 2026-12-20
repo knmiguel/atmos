@@ -761,8 +761,8 @@ func TestFindAllStackConfigsInPathsForStack_ErrorWrapping(t *testing.T) {
 		filepath.Join(os.TempDir(), "nonexistent-stacks-dir-test", "**", "*.yaml"),
 	}
 
-	_, _, _, err := FindAllStackConfigsInPathsForStack(
-		atmosConfig,
+	_, err := FindAllStackConfigsInPathsForStack(
+		&atmosConfig,
 		"test-stack",
 		includeStackPaths,
 		nil,
@@ -789,8 +789,8 @@ func TestFindAllStackConfigsInPathsForStack_GenuineGlobError(t *testing.T) {
 		filepath.Join(os.TempDir(), "nonexistent-stacks-dir-badpattern", "[invalid"),
 	}
 
-	_, _, _, err := FindAllStackConfigsInPathsForStack(
-		atmosConfig,
+	_, err := FindAllStackConfigsInPathsForStack(
+		&atmosConfig,
 		"test-stack",
 		includeStackPaths,
 		nil,
@@ -879,4 +879,30 @@ func TestFindAllStackConfigsInPaths_GenuineGlobError(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, errUtils.ErrNoStackManifestsFound),
 		"a genuine glob syntax error must not be reported as ErrNoStackManifestsFound")
+}
+
+func TestStackDiscoverySelectsOnlyAtmosHCL(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{"stack.tm.hcl", "terragrunt.hcl", ".terraform.lock.hcl", "main.tfcomponent.hcl", "deploy.tfdeploy.hcl", "production.hcl", "production.atmos.hcl"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, file), []byte("stack {}"), 0o600))
+	}
+	got, err := resolveStackGlobMatches(&schema.AtmosConfiguration{}, filepath.Join(root, "*.hcl"))
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(root, "production.atmos.hcl")}, got)
+}
+
+func TestExtensionlessNativeStackDiscovery(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	var expected []string
+	for _, name := range []string{"prod.atmos.star", "dev.yaml", "test.atmos.hcl", "catalog.star", "main.hcl"} {
+		path := filepath.Join(root, name)
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		if name != "catalog.star" && name != "main.hcl" {
+			expected = append(expected, path)
+		}
+	}
+	got, err := resolveStackGlobMatches(&schema.AtmosConfiguration{}, filepath.Join(root, "**", "*"))
+	require.NoError(t, err)
+	require.ElementsMatch(t, expected, got)
 }

@@ -10,6 +10,7 @@
 | [`emulator`](/steps/type/emulator) | Start, stop, or reset a local cloud emulator component. | `component`, `stack`, `action` |
 | [`http`](/steps/type/http) | Call an HTTP endpoint (alias: `webhook`). | `url`, `method`, `body`/`form`, `expect`, `retry` |
 | [`archive`](/steps/type/archive) | Pack (or update) a zip/tar/tgz archive. | `source`, `destination`, `action`, `format` |
+| [`artifact`](/steps/type/artifact) | Publish, pull, copy, inspect, list, search, delete, sign, verify, or read documents of versioned artifacts. | `action`, `repository`, `source`, `ref`, `artifact_name`, `version` |
 | [`publish`](/steps/type/publish) | Publish files to S3 or Git targets. | `source`, `target`, `destination` |
 | [`require`](/steps/type/require) | Assert that required tools are on PATH and files/dirs exist (alias: `assert`). | `tools`, `files`, `dirs`, `hint` |
 | [`workdir`](/steps/type/workdir) | Provision a repeatable writable directory from a source. | `path`, `source`, `reset` |
@@ -24,9 +25,9 @@
 | [`parallel`](/steps/type/parallel) | Run child steps concurrently with dependencies and bounded concurrency. | `steps`, `max_concurrency`, `fail`, `output`, `needs` |
 | [`test`](/steps/type/test) | Run checks with a test tree, progress, and failure-only logs. | `steps`, `title`, `fail`, `output` |
 | [`matrix`](/steps/type/matrix) | Expand axes into generated child steps and run them concurrently. | `matrix`, `steps`, `max_concurrency`, `fail`, `output` |
-| [`wait`](/steps/type/wait) | Block until named background container services are healthy. | `for` |
-| [`wait-all`](/steps/type/wait#wait-all) | Block until every background container service is healthy. | none |
-| [`cancel`](/steps/type/cancel) | Stop and remove a background container service. | `for` |
+| [`wait`](/steps/type/wait) | Block until named background steps (container services or shell processes) are ready. | `for` |
+| [`wait-all`](/steps/type/wait#wait-all) | Block until every background step is ready. | none |
+| [`cancel`](/steps/type/cancel) | Stop a background container service or shell process. | `for` |
 
 ## Interactive Types
 
